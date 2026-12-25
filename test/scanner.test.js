@@ -210,3 +210,73 @@ test("Regression: parseEther on amount variable in file referencing raw 6-decima
   const report = scanSource(src, "src/usdt-pay.ts");
   assert.ok(report.findings.some((f) => f.rule === "CELO_STABLECOIN_DECIMALS_MIX"));
 });
+
+test("Regression R2: multiline feeCurrency catches raw USDC/USDT address on next line", () => {
+  const src = `
+    export async function send(walletClient) {
+      return walletClient.sendTransaction({
+        to: "0x1111111111111111111111111111111111111111",
+        feeCurrency:
+          "0xcebA9300f2b948710d2653dD7B07f33A8B32118C",
+      });
+    }
+  `;
+  const report = scanSource(src, "src/multiline.ts");
+  assert.ok(report.findings.some((f) => f.rule === "CELO_RAW_FEE_CURRENCY"));
+});
+
+test("Regression R2: estimateContractGas with tiny 5% buffer and comment decoy triggers CELO_CIP64_GAS_HEADROOM", () => {
+  const src = `
+    const estimated = await pc.estimateContractGas(call);
+    // headroom for CIP-64: GAS_HEADROOM
+    const gas = (estimated * 105n) / 100n;
+    return wc.writeContract({ ...call, gas, feeCurrency: USDT_ADAPTER });
+  `;
+  const report = scanSource(src, "src/gas.ts");
+  assert.ok(report.findings.some((f) => f.rule === "CELO_CIP64_GAS_HEADROOM"));
+});
+
+test("Regression R2: MiniPay two-step approve + non-hardcoded functionName (subscribe) with permit comment", () => {
+  const src = `
+    // TODO: switch to EIP-2612 permit later
+    if (!window.ethereum?.isMiniPay) return null;
+    await writeContractAsync({ address: token, abi: erc20Abi, functionName: "approve", args: [plan, price] });
+    await writeContractAsync({ address: plan, abi: planAbi, functionName: "subscribe", args: [price] });
+  `;
+  const report = scanSource(src, "src/Subscribe.tsx");
+  assert.ok(report.findings.some((f) => f.rule === "MINIPAY_TWO_STEP_APPROVE"));
+});
+
+test("Regression R2: Hardhat commented etherscan + disabled sourcify + hex chainId 0xa4ec triggers MINIPAY_MISSING_VERIFICATION", () => {
+  const src = `
+    const config = {
+      networks: { celo: { url: "https://forno.celo.org", chainId: 0xa4ec } },
+      // etherscan: { apiKey: { celo: process.env.CELOSCAN_API_KEY } },
+      sourcify: { enabled: false },
+    };
+  `;
+  const report = scanSource(src, "hardhat.config.ts");
+  assert.ok(report.findings.some((f) => f.rule === "MINIPAY_MISSING_VERIFICATION"));
+});
+
+test("Regression R2: Foundry etherscan configured only for Sepolia (not Celo 42220) triggers MINIPAY_MISSING_VERIFICATION", () => {
+  const src = `
+    [rpc_endpoints]
+    mainnet_l2 = "https://forno.celo.org"
+    # Celoscan verification: see docs/deploy.md
+    [etherscan]
+    sepolia = { key = "\${ETHERSCAN_API_KEY}", chain = 11155111 }
+  `;
+  const report = scanSource(src, "foundry.toml");
+  assert.ok(report.findings.some((f) => f.rule === "MINIPAY_MISSING_VERIFICATION"));
+});
+
+test("Regression R2: inverse pay-all check (due > funds) with feeCurrency triggers CELO_PAY_ALL_GAS_RESERVE", () => {
+  const src = `
+    const funds = await pc.readContract({ address: USDM, functionName: "balanceOf", args: [payer] });
+    if (due > funds) throw new Error("Insufficient balance");
+    return wc.writeContract({ address: USDM, functionName: "transfer", args: [shop, due], feeCurrency: USDM });
+  `;
+  const report = scanSource(src, "src/settle.ts");
+  assert.ok(report.findings.some((f) => f.rule === "CELO_PAY_ALL_GAS_RESERVE"));
+});
