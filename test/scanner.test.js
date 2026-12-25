@@ -280,3 +280,145 @@ test("Regression R2: inverse pay-all check (due > funds) with feeCurrency trigge
   const report = scanSource(src, "src/settle.ts");
   assert.ok(report.findings.some((f) => f.rule === "CELO_PAY_ALL_GAS_RESERVE"));
 });
+
+
+test("Regression R3: TypeScript type-annotated raw USDC constant and quoted JSON feeCurrency are caught", () => {
+  const tsSrc = `
+    const usdcAddress: Address = "0xcebA9300f2b948710d2653dD7B07f33A8B32118C";
+    await wallet.sendTransaction({ to, value: 0n, feeCurrency: usdcAddress });
+  `;
+  assert.ok(scanSource(tsSrc, "src/tx.ts").findings.some((f) => f.rule === "CELO_RAW_FEE_CURRENCY"));
+
+  const jsonSrc = `{ "feeCurrency": "0xcebA9300f2b948710d2653dD7B07f33A8B32118C" }`;
+  assert.ok(scanSource(jsonSrc, "tx.json").findings.some((f) => f.rule === "CELO_RAW_FEE_CURRENCY"));
+});
+
+test("Regression R3: feeCurrency === USDC_TOKEN guard and plural FEE_CURRENCIES.USDC do not false-alarm", () => {
+  const guardSrc = `
+    export function assertFeeCurrency(feeCurrency: string) {
+      if (feeCurrency === USDC_TOKEN) throw new Error("Use adapter");
+    }
+  `;
+  assert.equal(scanSource(guardSrc, "src/guard.ts").findings.length, 0);
+
+  const mapSrc = `
+    const FEE_CURRENCIES = { USDC: "0x2F25deB3848C207fc8E0c34035B3Ba7fC157602B" };
+    await wallet.sendTransaction({ to, feeCurrency: FEE_CURRENCIES.USDC });
+  `;
+  assert.equal(scanSource(mapSrc, "src/map.ts").findings.length, 0);
+});
+
+test("Regression R3: multiline parseUnits, nested .toString(), camelCase amountUsdc, and inline comment FP", () => {
+  const nestedSrc = `const usdcAmt = parseUnits(amount.toString(), 18);`;
+  assert.ok(scanSource(nestedSrc, "src/a.ts").findings.some((f) => f.rule === "CELO_STABLECOIN_DECIMALS_MIX"));
+
+  const multiSrc = `
+    const USDC_AMOUNT = parseUnits(
+      input,
+      18,
+    );
+  `;
+  assert.ok(scanSource(multiSrc, "src/b.ts").findings.some((f) => f.rule === "CELO_STABLECOIN_DECIMALS_MIX"));
+
+  const camelSrc = `const amountUsdc = parseEther(rawInput);`;
+  assert.ok(scanSource(camelSrc, "src/c.ts").findings.some((f) => f.rule === "CELO_STABLECOIN_DECIMALS_MIX"));
+
+  const commentFpSrc = `const nativeCelo = parseEther("1"); // user also holds USDC`;
+  assert.equal(scanSource(commentFpSrc, "src/d.ts").findings.length, 0);
+
+  const normRatioFpSrc = `const normalized = (usdcAmount * 10n ** 18n) / (10n ** 6n);`;
+  assert.equal(scanSource(normRatioFpSrc, "src/e.ts").findings.length, 0);
+});
+
+test("Regression R3: inline estimateGas without headroom, +80_000n headroom FP, and viem transfer args pay-all", () => {
+  const inlineEst = `
+    await wallet.sendTransaction({
+      to,
+      feeCurrency: USDC_ADAPTER,
+      gas: await publicClient.estimateGas({ to, feeCurrency: USDC_ADAPTER }),
+    });
+  `;
+  assert.ok(scanSource(inlineEst, "src/gas.ts").findings.some((f) => f.rule === "CELO_CIP64_GAS_HEADROOM"));
+
+  const ok80k = `
+    const est = await publicClient.estimateGas({ to, feeCurrency: USDC_ADAPTER });
+    await wallet.sendTransaction({ to, feeCurrency: USDC_ADAPTER, gas: est + 80_000n });
+  `;
+  assert.equal(scanSource(ok80k, "src/gas-ok.ts").findings.filter((f) => f.rule === "CELO_CIP64_GAS_HEADROOM").length, 0);
+
+  const viemPayAll = `
+    await wallet.writeContract({
+      address: USDM,
+      functionName: "transfer",
+      args: [merchant, tokenBalance],
+      feeCurrency: USDM,
+    });
+  `;
+  assert.ok(scanSource(viemPayAll, "src/payall.ts").findings.some((f) => f.rule === "CELO_PAY_ALL_GAS_RESERVE"));
+});
+
+test("Regression R3: read-only multicall does not mask two-step approve; view allowance & Solidity .sol do not false-alarm", () => {
+  const mcBypass = `
+    const [bal] = await publicClient.multicall({ contracts: [] });
+    await wallet.writeContract({ address: USDM, functionName: "approve", args: [router, amt], feeCurrency: USDM });
+    await wallet.writeContract({ address: router, functionName: "swap", args: [amt], feeCurrency: USDM });
+  `;
+  assert.ok(scanSource(mcBypass, "src/minipay.ts").findings.some((f) => f.rule === "MINIPAY_TWO_STEP_APPROVE"));
+
+  const allowanceView = `
+    const cur = await publicClient.readContract({ address: USDM, functionName: "allowance", args: [user, router] });
+    if (cur < amt) await wallet.writeContract({ address: USDM, functionName: "approve", args: [router, amt], feeCurrency: USDM });
+  `;
+  assert.equal(scanSource(allowanceView, "src/allow.ts").findings.filter((f) => f.rule === "MINIPAY_TWO_STEP_APPROVE").length, 0);
+
+  const solContract = `
+    // MiniPay single-tx deposit wrapper
+    function depositWithApprove(uint256 amt) external {
+      token.approve(vault, amt);
+      vault.deposit(amt);
+    }
+  `;
+  assert.equal(scanSource(solContract, "contracts/Wrapper.sol").findings.filter((f) => f.rule === "MINIPAY_TWO_STEP_APPROVE").length, 0);
+});
+
+test("Regression R3: bounded etherscan block + trailing-comma disabled sourcify", () => {
+  const hhSrc = `
+    export default {
+      etherscan: { apiKey: { sepolia: process.env.KEY } },
+      sourcify: { enabled: false, },
+      networks: { celo: { url: "https://forno.celo.org", chainId: 42220 } },
+    };
+  `;
+  assert.ok(scanSource(hhSrc, "hardhat.config.ts").findings.some((f) => f.rule === "MINIPAY_MISSING_VERIFICATION"));
+});
+
+test("Regression R3: ZERO_RESERVE_DECL_RE ReDoS resistance stays strictly linear-time (< 50 ms on n=10000)", () => {
+  const adversarial = "let a" + "gas".repeat(10000);
+  const t0 = performance.now();
+  scanSource(adversarial, "redos.ts");
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 50, `Expected linear-time scan < 50ms, took ${elapsed.toFixed(2)}ms`);
+});
+
+test("Regression R3: CLI executes properly when invoked via npm-style symlink and supports -- end-of-options", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { parseArgs } = await import("../bin/celo-minipay-gate.js");
+  const parsed = parseArgs(["--format", "json", "--", "-weird-name.ts"]);
+  assert.equal(parsed.targetPath, "-weird-name.ts");
+  assert.equal(parsed.format, "json");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cmg-symlink-test-"));
+  try {
+    const sym = path.join(tmpDir, "celo-minipay-gate");
+    fs.symlinkSync(path.resolve("bin/celo-minipay-gate.js"), sym);
+    let exitCode = 0;
+    try {
+      execFileSync(process.execPath, [sym, "/nonexistent-symlink-check-xyz"], { encoding: "utf8", stdio: "pipe" });
+    } catch (e) {
+      exitCode = e.status;
+    }
+    assert.equal(exitCode, 1, "Symlinked CLI must execute and exit 1 on missing path, not silently exit 0");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

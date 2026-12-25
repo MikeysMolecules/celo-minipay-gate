@@ -20,6 +20,14 @@ const SECURITY_HEADERS = {
   "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 };
 
+const SCAN_CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, PAYMENT-SIGNATURE, X-PAYMENT",
+  "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+  "Access-Control-Max-Age": "86400",
+};
+
 const SAMPLE_PREVIEW_FILES = [
   {
     path: "src/pay.ts",
@@ -127,7 +135,9 @@ export function buildPaymentRequiredPayload(requestUrl, env, errorMessage = "Pay
   };
 }
 
-function validatePaymentHeader(rawHeader) {
+const ACCEPTED_ASSET_SET = new Set(X402_CELO_TOKENS.map((t) => t.asset.toLowerCase()));
+
+function validatePaymentHeader(rawHeader, env = {}) {
   if (typeof rawHeader !== "string" || !rawHeader.trim()) {
     return { ok: false, reason: "invalid_payment_header: empty header" };
   }
@@ -156,16 +166,49 @@ function validatePaymentHeader(rawHeader) {
   if (!parsed.accepted || parsed.accepted.network !== CELO_MAINNET_CAIP2 || parsed.accepted.scheme !== "exact") {
     return { ok: false, reason: "invalid_payment_header: unsupported network or scheme" };
   }
+  const asset = typeof parsed.accepted.asset === "string" ? parsed.accepted.asset.toLowerCase() : "";
+  if (!ACCEPTED_ASSET_SET.has(asset)) {
+    return { ok: false, reason: "invalid_payment_header: unsupported payment asset" };
+  }
+  if (String(parsed.accepted.amount || "") !== ATOMIC_PRICE_SIX_DEC) {
+    return { ok: false, reason: "invalid_payment_header: payment amount does not match offer" };
+  }
+  const { payTo } = resolvePayTo(env);
+  if (typeof parsed.accepted.payTo !== "string" || parsed.accepted.payTo.toLowerCase() !== payTo.toLowerCase()) {
+    return { ok: false, reason: "invalid_payment_header: payTo does not match offer" };
+  }
   const sig = parsed.payload && typeof parsed.payload.signature === "string" ? parsed.payload.signature : "";
   if (!/^0x[0-9a-fA-F]{130}$/.test(sig)) {
     return { ok: false, reason: "invalid_payment_header: invalid EIP-712 signature format" };
+  }
+  const auth = parsed.payload && parsed.payload.authorization;
+  if (auth !== undefined) {
+    if (!auth || typeof auth !== "object" || Array.isArray(auth)) {
+      return { ok: false, reason: "invalid_payment_header: malformed authorization object" };
+    }
+    if (!isValidEvmAddress(auth.from) || !isValidEvmAddress(auth.to) || auth.to.toLowerCase() !== payTo.toLowerCase()) {
+      return { ok: false, reason: "invalid_payment_header: invalid authorization from/to address" };
+    }
+    if (String(auth.value || "") !== ATOMIC_PRICE_SIX_DEC) {
+      return { ok: false, reason: "invalid_payment_header: authorization value does not match offer" };
+    }
+    if (typeof auth.nonce !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(auth.nonce)) {
+      return { ok: false, reason: "invalid_payment_header: invalid authorization nonce" };
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    const validAfter = Number(auth.validAfter);
+    const validBefore = Number(auth.validBefore);
+    if (!Number.isFinite(validAfter) || !Number.isFinite(validBefore) || validBefore <= nowSec || validAfter > nowSec + 300) {
+      return { ok: false, reason: "invalid_payment_header: authorization validity window expired or invalid" };
+    }
   }
   // Structural check passed, but cryptographic settlement requires live facilitator verification
   return { ok: false, reason: "payment_verification_required: facilitator verification not enabled on preview" };
 }
 
-function jsonResponse(data, status = 200, extraHeaders = {}) {
-  return new Response(JSON.stringify(data, null, 2), {
+function jsonResponse(data, status = 200, extraHeaders = {}, method = "GET") {
+  const body = method === "HEAD" ? null : JSON.stringify(data, null, 2);
+  return new Response(body, {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
@@ -192,16 +235,38 @@ function buildOpenApiSpec(origin) {
           summary: "Service health and x402 metadata",
           responses: { "200": { description: "Healthy service metadata" } },
         },
+        head: {
+          summary: "Service health headers without body",
+          responses: { "200": { description: "Healthy service headers" } },
+        },
       },
       "/preview": {
         get: {
           summary: "Free deterministic sample scan output",
           responses: { "200": { description: "Sample scan report" } },
         },
+        head: {
+          summary: "Sample scan headers without body",
+          responses: { "200": { description: "Sample scan headers" } },
+        },
+      },
+      "/openapi.json": {
+        get: {
+          summary: "OpenAPI 3.1 specification document",
+          responses: { "200": { description: "OpenAPI 3.1 JSON" } },
+        },
+        head: {
+          summary: "OpenAPI 3.1 headers without body",
+          responses: { "200": { description: "OpenAPI 3.1 headers" } },
+        },
       },
       "/scan": {
+        options: {
+          summary: "CORS preflight for cross-origin x402 clients",
+          responses: { "204": { description: "CORS preflight allowed" } },
+        },
         post: {
-          summary: "Paid x402 deterministic scan of submitted source files",
+          summary: "Paid x402 deterministic scan of submitted source files (preview payment gate until facilitator settlement is enabled)",
           requestBody: {
             required: true,
             content: {
@@ -227,7 +292,16 @@ function buildOpenApiSpec(origin) {
             },
           },
           responses: {
-            "402": { description: "x402 v2 Payment Required with PAYMENT-REQUIRED header and full outputSchema" },
+            "402": {
+              description: "x402 v2 Payment Required with PAYMENT-REQUIRED header and full outputSchema",
+              headers: {
+                "PAYMENT-REQUIRED": {
+                  description: "Base64-encoded JSON x402 v2 payment-required payload (< 8192 bytes)",
+                  schema: { type: "string" },
+                },
+              },
+            },
+            "405": { description: "Method not allowed (use POST or OPTIONS)" },
             "413": { description: "Payload exceeds 256 KiB limit" },
           },
         },
@@ -432,7 +506,7 @@ function renderLandingHtml(origin, payoutConfigured) {
     <header>
       <p class="eyebrow">Celo Mainnet (eip155:42220) · MIT Open Source</p>
       <h1>celo-minipay-gate</h1>
-      <p class="lead">When you or your AI coding bot ship a Celo or MiniPay payment app, one wrong token address, decimal mismatch, or missing gas buffer can make customer transactions fail on-chain. Run celo-minipay-gate from your terminal, import it in Node, or call this x402 API before every deploy to catch all five payment traps in milliseconds.</p>
+      <p class="lead">When you or your AI coding bot ship a Celo or MiniPay payment app, one wrong token address, decimal mismatch, or missing gas buffer can make customer transactions fail on-chain. Run celo-minipay-gate from your terminal, import it in Node, or call this x402 API before every deploy to catch all ${Object.keys(RULES).length} Celo and MiniPay payment traps in milliseconds.</p>
       <div class="actions">
         <a class="btn btn-primary" href="/preview">View Live Sample Scan</a>
         <a class="btn" href="/openapi.json">OpenAPI 3.1 Spec</a>
@@ -488,42 +562,65 @@ export async function handleRequest(request, env = {}) {
 
   if (path === "/health" && (method === "GET" || method === "HEAD")) {
     const { configured } = resolvePayTo(env);
-    return jsonResponse({
-      ok: true,
-      service: "celo-minipay-gate",
-      version: VERSION,
-      network: CELO_MAINNET_CAIP2,
-      rules: Object.keys(RULES).length,
-      verify402_compliant: true,
-      payout_configured: configured,
-      addresses: {
-        usdc_token: CELO_MAINNET_ADDRESSES.USDC_TOKEN,
-        usdc_adapter: CELO_MAINNET_ADDRESSES.USDC_ADAPTER,
-        usdt_token: CELO_MAINNET_ADDRESSES.USDT_TOKEN,
-        usdt_adapter: CELO_MAINNET_ADDRESSES.USDT_ADAPTER,
+    return jsonResponse(
+      {
+        ok: true,
+        service: "celo-minipay-gate",
+        version: VERSION,
+        mode: configured ? "payment_required" : "preview_payment_gate",
+        network: CELO_MAINNET_CAIP2,
+        rules: Object.keys(RULES).length,
+        verify402_compliant: true,
+        payout_configured: configured,
+        facilitator_settlement_enabled: false,
+        addresses: {
+          usdc_token: CELO_MAINNET_ADDRESSES.USDC_TOKEN,
+          usdc_adapter: CELO_MAINNET_ADDRESSES.USDC_ADAPTER,
+          usdt_token: CELO_MAINNET_ADDRESSES.USDT_TOKEN,
+          usdt_adapter: CELO_MAINNET_ADDRESSES.USDT_ADAPTER,
+        },
       },
-    });
+      200,
+      {},
+      method
+    );
   }
 
   if (path === "/preview" && (method === "GET" || method === "HEAD")) {
     const sampleReport = scanFiles(SAMPLE_PREVIEW_FILES);
-    return jsonResponse({
-      mode: "preview",
-      note: "Deterministic sample scan on an illustrative Celo/MiniPay payment snippet.",
-      report: sampleReport,
-    });
+    return jsonResponse(
+      {
+        mode: "preview",
+        note: "Deterministic sample scan on an illustrative Celo/MiniPay payment snippet.",
+        report: sampleReport,
+      },
+      200,
+      {},
+      method
+    );
   }
 
   if (path === "/openapi.json" && (method === "GET" || method === "HEAD")) {
-    return jsonResponse(buildOpenApiSpec(url.origin));
+    return jsonResponse(buildOpenApiSpec(url.origin), 200, {}, method);
   }
 
   if (path === "/scan") {
+    if (method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          ...SECURITY_HEADERS,
+          ...SCAN_CORS_HEADERS,
+        },
+      });
+    }
+
     if (method !== "POST") {
       return jsonResponse(
-        { error: "method_not_allowed", allow: "POST" },
+        { error: "method_not_allowed", allow: "POST, OPTIONS" },
         405,
-        { Allow: "POST" }
+        { Allow: "POST, OPTIONS", ...SCAN_CORS_HEADERS },
+        method
       );
     }
 
@@ -531,7 +628,8 @@ export async function handleRequest(request, env = {}) {
     if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BYTES) {
       return jsonResponse(
         { error: "payload_too_large", max_bytes: MAX_REQUEST_BYTES },
-        413
+        413,
+        SCAN_CORS_HEADERS
       );
     }
 
@@ -542,14 +640,20 @@ export async function handleRequest(request, env = {}) {
       "";
     let errorReason = "Payment required";
     if (paymentHeader) {
-      const check = validatePaymentHeader(paymentHeader);
+      const check = validatePaymentHeader(paymentHeader, env);
       errorReason = check.reason;
     }
 
-    const payload = buildPaymentRequiredPayload(url.toString(), env, errorReason);
+    // Use canonical resource URL without caller-controlled query string so PAYMENT-REQUIRED stays < 8192 bytes
+    const canonicalResourceUrl = `${url.origin}/scan`;
+    const payload = buildPaymentRequiredPayload(canonicalResourceUrl, env, errorReason);
     const headerValue = toBase64Utf8(JSON.stringify(payload));
+    if (headerValue.length > MAX_PAYMENT_HEADER_BYTES) {
+      return jsonResponse({ error: "payment_header_limit_exceeded" }, 500, SCAN_CORS_HEADERS);
+    }
     return jsonResponse(payload, 402, {
       "PAYMENT-REQUIRED": headerValue,
+      ...SCAN_CORS_HEADERS,
     });
   }
 

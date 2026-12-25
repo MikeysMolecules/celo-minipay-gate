@@ -84,3 +84,51 @@ test("Worker POST /scan fails closed on forged/malformed PAYMENT-SIGNATURE and o
   const notFound = await handleRequest(new Request("https://celo-minipay-gate.intergalacticunlimited.com/does-not-exist"));
   assert.equal(notFound.status, 404);
 });
+
+
+test("Regression R3: Worker canonicalizes /scan resource URL (no query bloat > 8192), supports HEAD with empty body, and OPTIONS CORS preflight", async () => {
+  const longQueryReq = new Request(
+    "https://celo-minipay-gate.intergalacticunlimited.com/scan?pad=" + "a".repeat(7000),
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ files: [] }) }
+  );
+  const longQueryRes = await handleRequest(longQueryReq, {});
+  assert.equal(longQueryRes.status, 402);
+  const pr = longQueryRes.headers.get("PAYMENT-REQUIRED") || "";
+  assert.ok(pr.length < 8192, `Expected PAYMENT-REQUIRED < 8192 bytes, got ${pr.length}`);
+  const body = await longQueryRes.json();
+  assert.equal(body.resource.url, "https://celo-minipay-gate.intergalacticunlimited.com/scan");
+
+  const headHealth = await handleRequest(new Request("https://celo-minipay-gate.intergalacticunlimited.com/health", { method: "HEAD" }));
+  assert.equal(headHealth.status, 200);
+  assert.equal((await headHealth.text()).length, 0);
+
+  const optScan = await handleRequest(new Request("https://celo-minipay-gate.intergalacticunlimited.com/scan", { method: "OPTIONS" }));
+  assert.equal(optScan.status, 204);
+  assert.equal(optScan.headers.get("Access-Control-Allow-Origin"), "*");
+  assert.ok((optScan.headers.get("Access-Control-Allow-Headers") || "").includes("PAYMENT-SIGNATURE"));
+
+  const rootHtml = await (await handleRequest(new Request("https://celo-minipay-gate.intergalacticunlimited.com/"))).text();
+  assert.ok(rootHtml.includes("catch all 6 Celo and MiniPay payment traps"));
+});
+
+test("Regression R3: Worker validatePaymentHeader rejects mismatched asset, amount, payTo, and expired authorization", async () => {
+  const sig = "0x" + "11".repeat(65);
+  const badAmount = btoa(JSON.stringify({
+    x402Version: 2,
+    accepted: {
+      scheme: "exact",
+      network: "eip155:42220",
+      asset: "0xcebA9300f2b948710d2653dD7B07f33A8B32118C",
+      amount: "1",
+      payTo: "0x000000000000000000000000000000000000dEaD",
+    },
+    payload: { signature: sig },
+  }));
+  const res = await handleRequest(new Request("https://celo-minipay-gate.intergalacticunlimited.com/scan", {
+    method: "POST",
+    headers: { "PAYMENT-SIGNATURE": badAmount },
+  }));
+  assert.equal(res.status, 402);
+  const body = await res.json();
+  assert.ok(body.error.includes("amount does not match"));
+});

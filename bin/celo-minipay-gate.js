@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import { VERSION } from "../src/constants.js";
 import { GateInputError, loadExceptions, parseIsoDate, todayIsoUtc } from "../src/exceptions.js";
 import { formatReport } from "../src/formatters.js";
@@ -29,6 +31,7 @@ export function parseArgs(argv) {
   let now = null;
   let showHelp = false;
   let showVersion = false;
+  let endOfOptions = false;
 
   const markFlag = (flag) => {
     if (seenFlags.has(flag)) {
@@ -39,6 +42,14 @@ export function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (endOfOptions) {
+      positional.push(arg);
+      continue;
+    }
+    if (arg === "--") {
+      endOfOptions = true;
+      continue;
+    }
     if (arg === "--help" || arg === "-h") {
       markFlag("--help");
       showHelp = true;
@@ -122,7 +133,15 @@ export function runCli(argv) {
   }
 }
 
-const isMain = import.meta.url === `file://${process.argv[1]}`;
-if (isMain) {
+function isInvokedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+}
+
+if (isInvokedDirectly()) {
   process.exit(runCli(process.argv.slice(2)));
 }

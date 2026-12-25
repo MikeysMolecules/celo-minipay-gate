@@ -36,6 +36,14 @@ const SKIP_DIRS = new Set([
   "proof",
 ]);
 
+function safeFsCall(fn, context) {
+  try {
+    return fn();
+  } catch (err) {
+    throw new GateInputError(`${context}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 export function scanDirectory(targetPath, options = {}) {
   if (typeof targetPath !== "string" || !targetPath.trim()) {
     throw new GateInputError("Target path must be a non-empty string");
@@ -44,14 +52,12 @@ export function scanDirectory(targetPath, options = {}) {
     throw new GateInputError("Target path contains null byte");
   }
 
-  let resolvedRoot;
-  try {
-    resolvedRoot = fs.realpathSync(targetPath);
-  } catch (err) {
-    throw new GateInputError(`Target path "${targetPath}" does not exist or is unreadable: ${err.message}`);
-  }
+  const resolvedRoot = safeFsCall(
+    () => fs.realpathSync(targetPath),
+    `Target path "${targetPath}" does not exist or is unreadable`
+  );
 
-  const stat = fs.statSync(resolvedRoot);
+  const stat = safeFsCall(() => fs.statSync(resolvedRoot), `Cannot stat "${targetPath}"`);
   const started = performance.now();
   const scannedPaths = [];
   const allFindings = [];
@@ -61,7 +67,7 @@ export function scanDirectory(targetPath, options = {}) {
     if (stat.size > MAX_FILE_BYTES) {
       throw new GateInputError(`File "${targetPath}" exceeds ${MAX_FILE_BYTES} byte limit (${stat.size} bytes)`);
     }
-    const content = fs.readFileSync(resolvedRoot, "utf8");
+    const content = safeFsCall(() => fs.readFileSync(resolvedRoot, "utf8"), `Cannot read file "${targetPath}"`);
     return scanSource(content, path.basename(resolvedRoot), options);
   }
 
@@ -72,7 +78,10 @@ export function scanDirectory(targetPath, options = {}) {
   const queue = [resolvedRoot];
   while (queue.length > 0) {
     const current = queue.pop();
-    const entries = fs.readdirSync(current, { withFileTypes: true });
+    const entries = safeFsCall(
+      () => fs.readdirSync(current, { withFileTypes: true }),
+      `Cannot read directory "${current}"`
+    );
     entries.sort((a, b) => a.name.localeCompare(b.name));
 
     for (const entry of entries) {
@@ -105,13 +114,13 @@ export function scanDirectory(targetPath, options = {}) {
         throw new GateInputError(`Directory exceeds maximum scan file count (${MAX_SCAN_FILES})`);
       }
 
-      const fstat = fs.statSync(fullPath);
+      const fstat = safeFsCall(() => fs.statSync(fullPath), `Cannot stat file "${fullPath}"`);
       if (fstat.size > MAX_FILE_BYTES) {
         throw new GateInputError(`File "${fullPath}" exceeds ${MAX_FILE_BYTES} byte limit (${fstat.size} bytes)`);
       }
 
       const rel = path.relative(resolvedRoot, fullPath).split(path.sep).join("/");
-      const content = fs.readFileSync(fullPath, "utf8");
+      const content = safeFsCall(() => fs.readFileSync(fullPath, "utf8"), `Cannot read file "${fullPath}"`);
       const single = scanSource(content, rel, options);
       scannedPaths.push(rel);
       allFindings.push(...single.findings);
