@@ -11,6 +11,9 @@ const DEFAULT_PLACEHOLDER_PAY_TO = "0x000000000000000000000000000000000000dEaD";
 const MAX_REQUEST_BYTES = 256 * 1024;
 const MAX_PAYMENT_HEADER_BYTES = 8192;
 const MAX_TIMEOUT_SECONDS = 120;
+const MAX_FILES_PER_SCAN = 200;
+const FACILITATOR_VERIFY_TIMEOUT_MS = 10000;
+const FACILITATOR_SETTLE_TIMEOUT_MS = 15000;
 const ATOMIC_PRICE_SIX_DEC = "10000"; // 0.01 USDC / USDT / USAT (6 decimals)
 
 const SECURITY_HEADERS = {
@@ -24,7 +27,7 @@ const SCAN_CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, PAYMENT-SIGNATURE, X-PAYMENT",
-  "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+  "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE",
   "Access-Control-Max-Age": "86400",
 };
 
@@ -91,6 +94,18 @@ function resolvePayTo(env) {
   return { payTo: DEFAULT_PLACEHOLDER_PAY_TO, configured: false };
 }
 
+function resolveFacilitator(env) {
+  const rawUrl = env && typeof env.FACILITATOR_URL === "string" ? env.FACILITATOR_URL.trim().replace(/\/+$/, "") : "";
+  const validUrl = /^https:\/\/[a-zA-Z0-9.-]+(?::\d+)?(?:\/.*)?$/.test(rawUrl) ? rawUrl : "";
+  const apiKey = env && typeof env.X402_API_KEY === "string" ? env.X402_API_KEY.trim() : "";
+  return {
+    facilitatorUrl: validUrl,
+    enabled: Boolean(validUrl),
+    apiKey,
+    apiKeyConfigured: Boolean(apiKey),
+  };
+}
+
 function toBase64Utf8(str) {
   const bytes = new TextEncoder().encode(str);
   let binary = "";
@@ -109,9 +124,8 @@ function fromBase64Utf8(b64) {
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
-export function buildPaymentRequiredPayload(requestUrl, env, errorMessage = "Payment required") {
-  const { payTo, configured } = resolvePayTo(env);
-  const accepts = X402_CELO_TOKENS.map((t) => ({
+function buildAcceptsOffers(payTo) {
+  return X402_CELO_TOKENS.map((t) => ({
     scheme: "exact",
     network: CELO_MAINNET_CAIP2,
     amount: ATOMIC_PRICE_SIX_DEC,
@@ -120,6 +134,11 @@ export function buildPaymentRequiredPayload(requestUrl, env, errorMessage = "Pay
     maxTimeoutSeconds: MAX_TIMEOUT_SECONDS,
     extra: t.extra,
   }));
+}
+
+export function buildPaymentRequiredPayload(requestUrl, env, errorMessage = "Payment required") {
+  const { payTo, configured } = resolvePayTo(env);
+  const accepts = buildAcceptsOffers(payTo);
 
   return {
     x402Version: 2,
@@ -135,7 +154,7 @@ export function buildPaymentRequiredPayload(requestUrl, env, errorMessage = "Pay
   };
 }
 
-const ACCEPTED_ASSET_SET = new Set(X402_CELO_TOKENS.map((t) => t.asset.toLowerCase()));
+const ACCEPTED_ASSET_MAP = new Map(X402_CELO_TOKENS.map((t) => [t.asset.toLowerCase(), t]));
 
 function validatePaymentHeader(rawHeader, env = {}) {
   if (typeof rawHeader !== "string" || !rawHeader.trim()) {
@@ -167,7 +186,8 @@ function validatePaymentHeader(rawHeader, env = {}) {
     return { ok: false, reason: "invalid_payment_header: unsupported network or scheme" };
   }
   const asset = typeof parsed.accepted.asset === "string" ? parsed.accepted.asset.toLowerCase() : "";
-  if (!ACCEPTED_ASSET_SET.has(asset)) {
+  const matchedToken = ACCEPTED_ASSET_MAP.get(asset);
+  if (!matchedToken) {
     return { ok: false, reason: "invalid_payment_header: unsupported payment asset" };
   }
   if (String(parsed.accepted.amount || "") !== ATOMIC_PRICE_SIX_DEC) {
@@ -202,8 +222,88 @@ function validatePaymentHeader(rawHeader, env = {}) {
       return { ok: false, reason: "invalid_payment_header: authorization validity window expired or invalid" };
     }
   }
-  // Structural check passed, but cryptographic settlement requires live facilitator verification
-  return { ok: false, reason: "payment_verification_required: facilitator verification not enabled on preview" };
+  const matchedOffer = {
+    scheme: "exact",
+    network: CELO_MAINNET_CAIP2,
+    amount: ATOMIC_PRICE_SIX_DEC,
+    asset: matchedToken.asset,
+    payTo,
+    maxTimeoutSeconds: MAX_TIMEOUT_SECONDS,
+    extra: matchedToken.extra,
+  };
+  return { ok: true, paymentPayload: parsed, matchedOffer };
+}
+
+function parseScanRequestBody(rawBody) {
+  let body;
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    return { ok: false, message: "Request body must be valid JSON" };
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { ok: false, message: "Request body must be a JSON object" };
+  }
+  if (!Array.isArray(body.files)) {
+    return { ok: false, message: "Field 'files' must be an array of { path, content } objects" };
+  }
+  if (body.files.length > MAX_FILES_PER_SCAN) {
+    return { ok: false, message: `Too many files (max ${MAX_FILES_PER_SCAN})` };
+  }
+  for (let i = 0; i < body.files.length; i++) {
+    const f = body.files[i];
+    if (!f || typeof f !== "object" || typeof f.path !== "string" || typeof f.content !== "string") {
+      return { ok: false, message: `files[${i}] must be an object with string 'path' and 'content'` };
+    }
+  }
+  if (body.exceptions !== undefined && !Array.isArray(body.exceptions)) {
+    return { ok: false, message: "Field 'exceptions' must be an array when provided" };
+  }
+  return { ok: true, files: body.files, exceptions: body.exceptions || [] };
+}
+
+async function callFacilitator(fetchImpl, url, bodyObj, apiKey, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers = {
+      "Content-Type": "application/json",
+      "Accept": "application/json",
+    };
+    if (apiKey) {
+      headers["X-API-Key"] = apiKey;
+    }
+    const res = await fetchImpl(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(bodyObj),
+      signal: controller.signal,
+    });
+    let json = null;
+    try {
+      json = await res.json();
+    } catch {
+      json = null;
+    }
+    return { ok: res.ok, status: res.status, json };
+  } catch (err) {
+    const isTimeout = err && err.name === "AbortError";
+    return { ok: false, status: 0, json: null, error: isTimeout ? "timeout" : "network_error" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function paymentRequiredResponse(canonicalResourceUrl, env, errorReason) {
+  const payload = buildPaymentRequiredPayload(canonicalResourceUrl, env, errorReason);
+  const headerValue = toBase64Utf8(JSON.stringify(payload));
+  if (headerValue.length > MAX_PAYMENT_HEADER_BYTES) {
+    return jsonResponse({ error: "payment_header_limit_exceeded" }, 500, SCAN_CORS_HEADERS);
+  }
+  return jsonResponse(payload, 402, {
+    "PAYMENT-REQUIRED": headerValue,
+    ...SCAN_CORS_HEADERS,
+  });
 }
 
 function jsonResponse(data, status = 200, extraHeaders = {}, method = "GET") {
@@ -266,7 +366,7 @@ function buildOpenApiSpec(origin) {
           responses: { "204": { description: "CORS preflight allowed" } },
         },
         post: {
-          summary: "Paid x402 deterministic scan of submitted source files (preview payment gate until facilitator settlement is enabled)",
+          summary: "Paid x402 deterministic scan of submitted source files (Celo mainnet x402 facilitator verification and settlement)",
           requestBody: {
             required: true,
             content: {
@@ -292,6 +392,16 @@ function buildOpenApiSpec(origin) {
             },
           },
           responses: {
+            "200": {
+              description: "Deterministic scan report with PAYMENT-RESPONSE settlement receipt header",
+              headers: {
+                "PAYMENT-RESPONSE": {
+                  description: "Base64-encoded JSON settlement receipt from the Celo x402 facilitator",
+                  schema: { type: "string" },
+                },
+              },
+            },
+            "400": { description: "Malformed JSON or invalid files array (never settled)" },
             "402": {
               description: "x402 v2 Payment Required with PAYMENT-REQUIRED header and full outputSchema",
               headers: {
@@ -318,7 +428,7 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-function renderLandingHtml(origin, payoutConfigured) {
+function renderLandingHtml(origin, payoutConfigured, facilitatorEnabled = false) {
   const safeOrigin = escapeHtml(origin);
   const rulesItems = Object.values(RULES)
     .map(
@@ -326,6 +436,11 @@ function renderLandingHtml(origin, payoutConfigured) {
         `<li class="rule-item"><div class="rule-head"><code class="rule-id">${escapeHtml(r.id)}</code><span class="badge badge-${escapeHtml(r.severity)}">${escapeHtml(r.severity.toUpperCase())}</span></div><p class="rule-title">${escapeHtml(r.title)}</p></li>`
     )
     .join("");
+  const payoutStatusText = payoutConfigured
+    ? facilitatorEnabled
+      ? "Configured (live Celo mainnet payout and x402 facilitator)"
+      : "Configured"
+    : "Preview placeholder until mainnet payout wallet is confirmed";
 
   return `<!doctype html>
 <html lang="en">
@@ -531,7 +646,7 @@ function renderLandingHtml(origin, payoutConfigured) {
 Content-Type: application/json
 
 {"files":[{"path":"src/pay.ts","content":"..."}]}</pre>
-      <p class="meta">Returns HTTP 402 Payment Required with a compact PAYMENT-REQUIRED header (under 8 KB), full outputSchema, maxTimeoutSeconds set to 120, and Celo mainnet (eip155:42220) offers for USDC, USDT, and USAT (10000 atomic units). Payout status: ${payoutConfigured ? "Configured" : "Preview placeholder until mainnet payout wallet is confirmed"}.</p>
+      <p class="meta">Returns HTTP 402 Payment Required with a compact PAYMENT-REQUIRED header (under 8 KB), full outputSchema, maxTimeoutSeconds set to 120, and Celo mainnet (eip155:42220) offers for USDC, USDT, and USAT (10000 atomic units). Payout status: ${payoutStatusText}.</p>
     </section>
 
     <footer>
@@ -542,14 +657,16 @@ Content-Type: application/json
 </html>`;
 }
 
-export async function handleRequest(request, env = {}) {
+export async function handleRequest(request, env = {}, options = {}) {
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
   const path = url.pathname;
+  const fetchImpl = options.fetchImpl || globalThis.fetch;
 
   if (path === "/" && (method === "GET" || method === "HEAD")) {
     const { configured } = resolvePayTo(env);
-    const html = renderLandingHtml(url.origin, configured);
+    const { enabled: facilitatorEnabled } = resolveFacilitator(env);
+    const html = renderLandingHtml(url.origin, configured, configured && facilitatorEnabled);
     return new Response(method === "HEAD" ? null : html, {
       status: 200,
       headers: {
@@ -562,17 +679,25 @@ export async function handleRequest(request, env = {}) {
 
   if (path === "/health" && (method === "GET" || method === "HEAD")) {
     const { configured } = resolvePayTo(env);
+    const { facilitatorUrl, enabled: facilitatorEnabled, apiKeyConfigured } = resolveFacilitator(env);
+    const liveSettlementEnabled = configured && facilitatorEnabled;
     return jsonResponse(
       {
         ok: true,
         service: "celo-minipay-gate",
         version: VERSION,
-        mode: configured ? "payment_required" : "preview_payment_gate",
+        mode: liveSettlementEnabled
+          ? "live_x402_facilitator"
+          : configured
+            ? "payment_required"
+            : "preview_payment_gate",
         network: CELO_MAINNET_CAIP2,
         rules: Object.keys(RULES).length,
         verify402_compliant: true,
         payout_configured: configured,
-        facilitator_settlement_enabled: false,
+        facilitator_settlement_enabled: liveSettlementEnabled,
+        facilitator_url: facilitatorEnabled ? facilitatorUrl : null,
+        facilitator_api_key_configured: apiKeyConfigured,
         addresses: {
           usdc_token: CELO_MAINNET_ADDRESSES.USDC_TOKEN,
           usdc_adapter: CELO_MAINNET_ADDRESSES.USDC_ADAPTER,
@@ -633,26 +758,113 @@ export async function handleRequest(request, env = {}) {
       );
     }
 
+    // Use canonical resource URL without caller-controlled query string so PAYMENT-REQUIRED stays < 8192 bytes
+    const canonicalResourceUrl = `${url.origin}/scan`;
+
     // Check optional x402 payment header strictly (fail-closed)
     const paymentHeader =
       request.headers.get("payment-signature") ||
       request.headers.get("x-payment") ||
       "";
-    let errorReason = "Payment required";
-    if (paymentHeader) {
-      const check = validatePaymentHeader(paymentHeader, env);
-      errorReason = check.reason;
+    if (!paymentHeader) {
+      return paymentRequiredResponse(canonicalResourceUrl, env, "Payment required");
     }
 
-    // Use canonical resource URL without caller-controlled query string so PAYMENT-REQUIRED stays < 8192 bytes
-    const canonicalResourceUrl = `${url.origin}/scan`;
-    const payload = buildPaymentRequiredPayload(canonicalResourceUrl, env, errorReason);
-    const headerValue = toBase64Utf8(JSON.stringify(payload));
-    if (headerValue.length > MAX_PAYMENT_HEADER_BYTES) {
-      return jsonResponse({ error: "payment_header_limit_exceeded" }, 500, SCAN_CORS_HEADERS);
+    const check = validatePaymentHeader(paymentHeader, env);
+    if (!check.ok) {
+      return paymentRequiredResponse(canonicalResourceUrl, env, check.reason);
     }
-    return jsonResponse(payload, 402, {
-      "PAYMENT-REQUIRED": headerValue,
+
+    // Validate request body BEFORE settling so malformed requests return 400 without charging caller
+    let rawBody = "";
+    try {
+      rawBody = await request.text();
+    } catch {
+      return jsonResponse(
+        { error: "invalid_request_body", message: "Unable to read request body" },
+        400,
+        SCAN_CORS_HEADERS
+      );
+    }
+    if (new TextEncoder().encode(rawBody).length > MAX_REQUEST_BYTES) {
+      return jsonResponse(
+        { error: "payload_too_large", max_bytes: MAX_REQUEST_BYTES },
+        413,
+        SCAN_CORS_HEADERS
+      );
+    }
+    const parsedBody = parseScanRequestBody(rawBody);
+    if (!parsedBody.ok) {
+      return jsonResponse(
+        { error: "invalid_request_body", message: parsedBody.message },
+        400,
+        SCAN_CORS_HEADERS
+      );
+    }
+
+    const { configured } = resolvePayTo(env);
+    const { facilitatorUrl, enabled: facilitatorEnabled, apiKey } = resolveFacilitator(env);
+    if (!configured || !facilitatorEnabled || typeof fetchImpl !== "function") {
+      return paymentRequiredResponse(
+        canonicalResourceUrl,
+        env,
+        "payment_verification_required: facilitator verification not enabled on preview"
+      );
+    }
+
+    const facilitatorPayload = {
+      x402Version: 2,
+      paymentPayload: check.paymentPayload,
+      paymentRequirements: check.matchedOffer,
+    };
+
+    // 1. Verify payment signature cryptographically with Celo x402 facilitator
+    const verifyResult = await callFacilitator(
+      fetchImpl,
+      `${facilitatorUrl}/verify`,
+      facilitatorPayload,
+      apiKey,
+      FACILITATOR_VERIFY_TIMEOUT_MS
+    );
+    if (!verifyResult.ok || !verifyResult.json || verifyResult.json.isValid !== true) {
+      const reason =
+        (verifyResult.json && (verifyResult.json.invalidReason || verifyResult.json.error)) ||
+        verifyResult.error ||
+        `http_${verifyResult.status}`;
+      return paymentRequiredResponse(
+        canonicalResourceUrl,
+        env,
+        `payment_verification_failed: ${String(reason).slice(0, 120)}`
+      );
+    }
+
+    // 2. Run deterministic scan before settling
+    const report = scanFiles(parsedBody.files, { exceptions: parsedBody.exceptions });
+
+    // 3. Settle verified payment on-chain via Celo x402 facilitator
+    const settleResult = await callFacilitator(
+      fetchImpl,
+      `${facilitatorUrl}/settle`,
+      facilitatorPayload,
+      apiKey,
+      FACILITATOR_SETTLE_TIMEOUT_MS
+    );
+    if (!settleResult.ok || !settleResult.json || settleResult.json.success !== true) {
+      const reason =
+        (settleResult.json && (settleResult.json.errorReason || settleResult.json.error || settleResult.json.message)) ||
+        settleResult.error ||
+        `http_${settleResult.status}`;
+      return paymentRequiredResponse(
+        canonicalResourceUrl,
+        env,
+        `payment_settlement_failed: ${String(reason).slice(0, 120)}`
+      );
+    }
+
+    const paymentResponseHeader = toBase64Utf8(JSON.stringify(settleResult.json));
+    return jsonResponse(report, 200, {
+      "PAYMENT-RESPONSE": paymentResponseHeader,
+      "X-PAYMENT-RESPONSE": paymentResponseHeader,
       ...SCAN_CORS_HEADERS,
     });
   }

@@ -132,3 +132,157 @@ test("Regression R3: Worker validatePaymentHeader rejects mismatched asset, amou
   const body = await res.json();
   assert.ok(body.error.includes("amount does not match"));
 });
+
+
+const LIVE_ENV = {
+  PAY_TO_ADDRESS: "0xac1Dbfe67658b9e5cE152976DFeD6Deb6F7fEf20",
+  FACILITATOR_URL: "https://api.x402.celo.org",
+  X402_API_KEY: "x402_test_key",
+};
+
+function makeValidPaymentHeader(payTo = LIVE_ENV.PAY_TO_ADDRESS) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  return btoa(JSON.stringify({
+    x402Version: 2,
+    accepted: {
+      scheme: "exact",
+      network: "eip155:42220",
+      asset: "0xcebA9300f2b948710d2653dD7B07f33A8B32118C",
+      amount: "10000",
+      payTo,
+    },
+    payload: {
+      signature: "0x" + "11".repeat(64) + "1b",
+      authorization: {
+        from: "0x1111111111111111111111111111111111111111",
+        to: payTo,
+        value: "10000",
+        validAfter: "0",
+        validBefore: String(nowSec + 3600),
+        nonce: "0x" + "22".repeat(32),
+      },
+    },
+  }));
+}
+
+test("Live wallet + facilitator /health reports payout_configured and facilitator_settlement_enabled", async () => {
+  const res = await handleRequest(
+    new Request("https://celo-minipay-gate.intergalacticunlimited.com/health"),
+    LIVE_ENV
+  );
+  assert.equal(res.status, 200);
+  const h = await res.json();
+  assert.equal(h.payout_configured, true);
+  assert.equal(h.facilitator_settlement_enabled, true);
+  assert.equal(h.mode, "live_x402_facilitator");
+  assert.equal(h.facilitator_url, "https://api.x402.celo.org");
+  assert.equal(h.facilitator_api_key_configured, true);
+});
+
+test("Live x402 POST /scan happy path: /verify + scanFiles + /settle returns HTTP 200 + PAYMENT-RESPONSE", async () => {
+  const calls = [];
+  const mockFetch = async (url, init) => {
+    calls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+    if (url.endsWith("/verify")) {
+      return new Response(JSON.stringify({ isValid: true, payer: "0x1111111111111111111111111111111111111111" }), { status: 200 });
+    }
+    if (url.endsWith("/settle")) {
+      return new Response(JSON.stringify({
+        success: true,
+        transaction: "0x" + "ab".repeat(32),
+        network: "eip155:42220",
+        payer: "0x1111111111111111111111111111111111111111",
+      }), { status: 200 });
+    }
+    throw new Error("unexpected url " + url);
+  };
+
+  const req = new Request("https://celo-minipay-gate.intergalacticunlimited.com/scan", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "PAYMENT-SIGNATURE": makeValidPaymentHeader(),
+    },
+    body: JSON.stringify({
+      files: [{ path: "src/pay.ts", content: 'const USDC = "0xcebA9300f2b948710d2653dD7B07f33A8B32118C"; parseEther(usdcAmount);' }],
+    }),
+  });
+  const res = await handleRequest(req, LIVE_ENV, { fetchImpl: mockFetch });
+  assert.equal(res.status, 200);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, "https://api.x402.celo.org/verify");
+  assert.equal(calls[1].url, "https://api.x402.celo.org/settle");
+  assert.equal(calls[0].headers["X-API-Key"], "x402_test_key");
+  assert.equal(calls[0].body.paymentRequirements.payTo, LIVE_ENV.PAY_TO_ADDRESS);
+
+  const prHeader = res.headers.get("PAYMENT-RESPONSE");
+  assert.ok(prHeader && prHeader.length > 0);
+  const receipt = JSON.parse(atob(prHeader));
+  assert.equal(receipt.success, true);
+  assert.equal(receipt.network, "eip155:42220");
+
+  const report = await res.json();
+  assert.equal(report.tool, "celo-minipay-gate");
+  assert.equal(report.verdict, "BLOCK");
+});
+
+test("Live x402 POST /scan fails closed (402) on /verify rejection, /settle rejection, and facilitator network/5xx errors", async () => {
+  const scenarios = [
+    {
+      name: "verify_rejected",
+      fetchImpl: async () => new Response(JSON.stringify({ isValid: false, invalidReason: "invalid_signature" }), { status: 400 }),
+      expectSubstr: "payment_verification_failed",
+    },
+    {
+      name: "settle_rejected",
+      fetchImpl: async (url) => url.endsWith("/verify")
+        ? new Response(JSON.stringify({ isValid: true }), { status: 200 })
+        : new Response(JSON.stringify({ success: false, errorReason: "insufficient_balance" }), { status: 402 }),
+      expectSubstr: "payment_settlement_failed",
+    },
+    {
+      name: "facilitator_5xx",
+      fetchImpl: async () => new Response("upstream error", { status: 503 }),
+      expectSubstr: "payment_verification_failed: http_503",
+    },
+    {
+      name: "facilitator_network_error",
+      fetchImpl: async () => { throw new Error("ECONNRESET"); },
+      expectSubstr: "payment_verification_failed: network_error",
+    },
+  ];
+
+  for (const s of scenarios) {
+    const req = new Request("https://celo-minipay-gate.intergalacticunlimited.com/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "PAYMENT-SIGNATURE": makeValidPaymentHeader(),
+      },
+      body: JSON.stringify({ files: [{ path: "a.ts", content: "const a = 1;" }] }),
+    });
+    const res = await handleRequest(req, LIVE_ENV, { fetchImpl: s.fetchImpl });
+    assert.equal(res.status, 402, `Scenario ${s.name} must fail closed with 402`);
+    assert.ok(res.headers.get("PAYMENT-REQUIRED"), `Scenario ${s.name} must include PAYMENT-REQUIRED`);
+    const body = await res.json();
+    assert.ok(body.error.includes(s.expectSubstr), `Scenario ${s.name}: got ${body.error}`);
+  }
+});
+
+test("Live x402 POST /scan returns 400 on malformed JSON with payment header and makes ZERO facilitator calls", async () => {
+  let called = 0;
+  const mockFetch = async () => { called++; return new Response("{}", { status: 200 }); };
+  const req = new Request("https://celo-minipay-gate.intergalacticunlimited.com/scan", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "PAYMENT-SIGNATURE": makeValidPaymentHeader(),
+    },
+    body: "{not-valid-json",
+  });
+  const res = await handleRequest(req, LIVE_ENV, { fetchImpl: mockFetch });
+  assert.equal(res.status, 400);
+  assert.equal(called, 0);
+  const body = await res.json();
+  assert.equal(body.error, "invalid_request_body");
+});

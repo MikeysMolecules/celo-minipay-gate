@@ -5,4 +5,5 @@ workers_dev = false
 preview_urls = false
 
 [vars]
-PAY_TO_ADDRESS = "0x000000000000000000000000000000000000dEaD"
+PAY_TO_ADDRESS = "0xac1Dbfe67658b9e5cE152976DFeD6Deb6F7fEf20"
+FACILITATOR_URL = "https://api.x402.celo.org"
