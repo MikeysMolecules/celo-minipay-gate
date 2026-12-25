@@ -1,0 +1,128 @@
+#!/usr/bin/env node
+import { VERSION } from "../src/constants.js";
+import { GateInputError, loadExceptions, parseIsoDate, todayIsoUtc } from "../src/exceptions.js";
+import { formatReport } from "../src/formatters.js";
+import { scanDirectory } from "../src/scanner.js";
+
+const VALID_FORMATS = new Set(["text", "md", "json"]);
+
+function printHelp() {
+  console.log(`celo-minipay-gate v${VERSION}
+
+Usage:
+  celo-minipay-gate <path> [--format text|md|json] [--exceptions <file>] [--now YYYY-MM-DD]
+  celo-minipay-gate --version
+  celo-minipay-gate --help
+
+Exit codes:
+  0  PASS or REVIEW (0 blocker findings)
+  1  Invalid CLI arguments, unreadable file, symlink escape, or expired/malformed exception
+  2  BLOCK (1 or more blocker findings)
+`);
+}
+
+export function parseArgs(argv) {
+  const seenFlags = new Set();
+  const positional = [];
+  let format = "text";
+  let exceptionsPath = null;
+  let now = null;
+  let showHelp = false;
+  let showVersion = false;
+
+  const markFlag = (flag) => {
+    if (seenFlags.has(flag)) {
+      throw new GateInputError(`Duplicate flag: ${flag}`);
+    }
+    seenFlags.add(flag);
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") {
+      markFlag("--help");
+      showHelp = true;
+    } else if (arg === "--version" || arg === "-v") {
+      markFlag("--version");
+      showVersion = true;
+    } else if (arg === "--format") {
+      markFlag("--format");
+      if (i + 1 >= argv.length || argv[i + 1].startsWith("-")) {
+        throw new GateInputError("--format requires a value (text, md, or json)");
+      }
+      format = argv[++i];
+      if (!VALID_FORMATS.has(format)) {
+        throw new GateInputError(`Invalid --format "${format}". Expected text, md, or json.`);
+      }
+    } else if (arg === "--exceptions") {
+      markFlag("--exceptions");
+      if (i + 1 >= argv.length || argv[i + 1].startsWith("-")) {
+        throw new GateInputError("--exceptions requires a file path");
+      }
+      exceptionsPath = argv[++i];
+    } else if (arg === "--now") {
+      markFlag("--now");
+      if (i + 1 >= argv.length || argv[i + 1].startsWith("-")) {
+        throw new GateInputError("--now requires a YYYY-MM-DD date");
+      }
+      now = parseIsoDate(argv[++i], "--now");
+    } else if (arg.startsWith("-")) {
+      throw new GateInputError(`Unknown flag: ${arg}`);
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  if (showHelp || showVersion) {
+    return { showHelp, showVersion };
+  }
+
+  if (positional.length === 0) {
+    throw new GateInputError("Missing required <path> argument. Run with --help for usage.");
+  }
+  if (positional.length > 1) {
+    throw new GateInputError(`Expected a single <path> argument, received ${positional.length}`);
+  }
+
+  return {
+    showHelp: false,
+    showVersion: false,
+    targetPath: positional[0],
+    format,
+    exceptionsPath,
+    now: now || todayIsoUtc(),
+  };
+}
+
+export function runCli(argv) {
+  try {
+    const opts = parseArgs(argv);
+    if (opts.showHelp) {
+      printHelp();
+      return 0;
+    }
+    if (opts.showVersion) {
+      console.log(VERSION);
+      return 0;
+    }
+
+    const exceptions = opts.exceptionsPath
+      ? loadExceptions(opts.exceptionsPath, opts.now)
+      : [];
+    const report = scanDirectory(opts.targetPath, { exceptions });
+    console.log(formatReport(report, opts.format));
+    return report.summary.blockers > 0 ? 2 : 0;
+  } catch (err) {
+    if (err instanceof GateInputError) {
+      console.error(`ERROR: ${err.message}`);
+      return 1;
+    }
+    console.error(`INTERNAL ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+}
+
+const isMain = import.meta.url === `file://${process.argv[1]}`;
+if (isMain) {
+  process.exit(runCli(process.argv.slice(2)));
+}

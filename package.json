@@ -1,0 +1,36 @@
+{
+  "name": "celo-minipay-gate",
+  "version": "1.0.0",
+  "description": "Deterministic pre-deploy scanner for Celo fee-currency, CIP-64 gas, stablecoin decimal, and MiniPay bugs, plus a verify402-compliant x402 Cloudflare Worker API.",
+  "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "bin": {
+    "celo-minipay-gate": "./bin/celo-minipay-gate.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "celo",
+    "minipay",
+    "cip-64",
+    "feecurrency",
+    "x402",
+    "verify402",
+    "stablecoin",
+    "scanner",
+    "cli"
+  ],
+  "author": "Michael York <info@intergalacticunlimited.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MikeysMolecules/celo-minipay-gate.git"
+  }
+}
