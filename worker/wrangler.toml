@@ -5,5 +5,5 @@ workers_dev = false
 preview_urls = false
 
 [vars]
-PAY_TO_ADDRESS = "0xac1Dbfe67658b9e5cE152976DFeD6Deb6F7fEf20"
+PAY_TO_ADDRESS = "0x0d75872c1C3C72A26f3F1eDD403D47b13A37aC0E"
 FACILITATOR_URL = "https://api.x402.celo.org"

@@ -17,6 +17,7 @@ const FACILITATOR_SETTLE_TIMEOUT_MS = 15000;
 const ATOMIC_PRICE_SIX_DEC = "10000"; // 0.01 USDC / USDT / USAT (6 decimals)
 
 const SECURITY_HEADERS = {
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
   "Referrer-Policy": "no-referrer",
@@ -202,10 +203,10 @@ function validatePaymentHeader(rawHeader, env = {}) {
     return { ok: false, reason: "invalid_payment_header: invalid EIP-712 signature format" };
   }
   const auth = parsed.payload && parsed.payload.authorization;
-  if (auth !== undefined) {
-    if (!auth || typeof auth !== "object" || Array.isArray(auth)) {
-      return { ok: false, reason: "invalid_payment_header: malformed authorization object" };
-    }
+  if (!auth || typeof auth !== "object" || Array.isArray(auth)) {
+    return { ok: false, reason: "invalid_payment_header: missing authorization object" };
+  }
+  {
     if (!isValidEvmAddress(auth.from) || !isValidEvmAddress(auth.to) || auth.to.toLowerCase() !== payTo.toLowerCase()) {
       return { ok: false, reason: "invalid_payment_header: invalid authorization from/to address" };
     }
@@ -218,7 +219,7 @@ function validatePaymentHeader(rawHeader, env = {}) {
     const nowSec = Math.floor(Date.now() / 1000);
     const validAfter = Number(auth.validAfter);
     const validBefore = Number(auth.validBefore);
-    if (!Number.isFinite(validAfter) || !Number.isFinite(validBefore) || validBefore <= nowSec || validAfter > nowSec + 300) {
+    if (!Number.isFinite(validAfter) || !Number.isFinite(validBefore) || validBefore <= nowSec || validAfter > nowSec + 300 || validAfter >= validBefore) {
       return { ok: false, reason: "invalid_payment_header: authorization validity window expired or invalid" };
     }
   }

@@ -253,7 +253,7 @@ export function scanSource(source, file = "<memory>", options = {}) {
 
     const feeMatch = line.match(FEE_CURRENCY_KEY_RE);
     let feeRhs = feeMatch ? feeMatch[1] : null;
-    if (!feeRhs && FEE_CURRENCY_KEY_ONLY_RE.test(trimmed)) {
+    if (!feeRhs && trimmed.length <= 200 && FEE_CURRENCY_KEY_ONLY_RE.test(trimmed)) {
       for (let look = i + 1; look <= Math.min(i + 2, lines.length - 1); look++) {
         const nextTrim = nonCommentLines[look].trim();
         if (!nextTrim) continue;

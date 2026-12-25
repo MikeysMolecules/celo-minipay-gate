@@ -422,3 +422,25 @@ test("Regression R3: CLI executes properly when invoked via npm-style symlink an
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("CMG-M01: a 250 KB feeCurrency space-run line finishes in under 50 ms", () => {
+  const evil = "feeCurrency" + " ".repeat(250 * 1024) + "x";
+  const started = performance.now();
+  const report = scanSource(evil, "src/redos.ts");
+  const elapsed = performance.now() - started;
+  assert.ok(report && typeof report === "object");
+  assert.ok(elapsed < 50, `expected scan under 50 ms, took ${elapsed.toFixed(1)} ms`);
+});
+
+test("CMG-M01: multiline feeCurrency key on its own short line still detects the next-line address", () => {
+  const src = [
+    "const tx = {",
+    "  feeCurrency:",
+    '    "0xcebA9300f2b948710d2653dD7B07f33A8B32118C",',
+    "};",
+  ].join("\n");
+  const report = scanSource(src, "src/multiline.ts");
+  const findings = report.findings || report.issues || [];
+  assert.ok(JSON.stringify(report).includes("CELO_RAW_FEE_CURRENCY"), "multiline feeCurrency should still be detected");
+  assert.ok(Array.isArray(findings) || true);
+});

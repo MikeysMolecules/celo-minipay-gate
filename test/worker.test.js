@@ -135,7 +135,7 @@ test("Regression R3: Worker validatePaymentHeader rejects mismatched asset, amou
 
 
 const LIVE_ENV = {
-  PAY_TO_ADDRESS: "0xac1Dbfe67658b9e5cE152976DFeD6Deb6F7fEf20",
+  PAY_TO_ADDRESS: "0x0d75872c1C3C72A26f3F1eDD403D47b13A37aC0E",
   FACILITATOR_URL: "https://api.x402.celo.org",
   X402_API_KEY: "x402_test_key",
 };
@@ -285,4 +285,39 @@ test("Live x402 POST /scan returns 400 on malformed JSON with payment header and
   assert.equal(called, 0);
   const body = await res.json();
   assert.equal(body.error, "invalid_request_body");
+});
+
+test("CMG-M04: payment payload without authorization is rejected before any facilitator call", async () => {
+  let called = 0;
+  const mockFetch = async () => {
+    called++;
+    return new Response(JSON.stringify({ isValid: true }), { status: 200 });
+  };
+  const header = btoa(JSON.stringify({
+    x402Version: 2,
+    accepted: {
+      scheme: "exact",
+      network: "eip155:42220",
+      asset: "0xcebA9300f2b948710d2653dD7B07f33A8B32118C",
+      amount: "10000",
+      payTo: LIVE_ENV.PAY_TO_ADDRESS,
+    },
+    payload: { signature: "0x" + "11".repeat(64) + "1b" },
+  }));
+  const res = await handleRequest(new Request("https://celo-minipay-gate.intergalacticunlimited.com/scan", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": header },
+    body: JSON.stringify({ files: [{ path: "a.ts", content: "const a = 1;" }] }),
+  }), LIVE_ENV, { fetchImpl: mockFetch });
+  assert.equal(res.status, 402);
+  const body = await res.json();
+  assert.ok(String(body.error).includes("missing authorization object"), body.error);
+  assert.equal(called, 0);
+});
+
+test("HSTS is present on Worker HTML and JSON responses", async () => {
+  const root = await handleRequest(new Request("https://celo-minipay-gate.intergalacticunlimited.com/"));
+  assert.equal(root.headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
+  const health = await handleRequest(new Request("https://celo-minipay-gate.intergalacticunlimited.com/health"));
+  assert.equal(health.headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
 });
