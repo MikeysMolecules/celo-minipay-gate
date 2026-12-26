@@ -321,3 +321,141 @@ test("HSTS is present on Worker HTML and JSON responses", async () => {
   const health = await handleRequest(new Request("https://celo-minipay-gate.intergalacticunlimited.com/health"));
   assert.equal(health.headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
 });
+
+test("PR131 Option A: 400, 413, and failed verification 402 bodies include paymentSettled false", async () => {
+  const base = "https://celo-minipay-gate.intergalacticunlimited.com/scan";
+  const goodBody = JSON.stringify({ files: [{ path: "a.ts", content: "const a = 1;" }] });
+  let facilitatorCalls = 0;
+  const countingFetch = async () => {
+    facilitatorCalls++;
+    return new Response(JSON.stringify({ isValid: true }), { status: 200 });
+  };
+
+  // 400 malformed JSON with a payment header
+  const r400 = await handleRequest(new Request(base, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": makeValidPaymentHeader() },
+    body: "{not-valid-json",
+  }), LIVE_ENV, { fetchImpl: countingFetch });
+  assert.equal(r400.status, 400);
+  assert.equal((await r400.json()).paymentSettled, false);
+
+  // 400 invalid files array
+  const r400b = await handleRequest(new Request(base, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": makeValidPaymentHeader() },
+    body: JSON.stringify({ files: "nope" }),
+  }), LIVE_ENV, { fetchImpl: countingFetch });
+  assert.equal(r400b.status, 400);
+  assert.equal((await r400b.json()).paymentSettled, false);
+
+  // 413 by declared content-length (270 KB)
+  const r413 = await handleRequest(new Request(base, {
+    method: "POST",
+    headers: { "Content-Length": String(270 * 1024) },
+  }), LIVE_ENV, { fetchImpl: countingFetch });
+  assert.equal(r413.status, 413);
+  assert.equal((await r413.json()).paymentSettled, false);
+
+  // 413 by actual body size with a payment header
+  const big = JSON.stringify({ files: [{ path: "big.ts", content: "a".repeat(270 * 1024) }] });
+  const r413b = await handleRequest(new Request(base, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": makeValidPaymentHeader() },
+    body: big,
+  }), LIVE_ENV, { fetchImpl: countingFetch });
+  assert.equal(r413b.status, 413);
+  assert.equal((await r413b.json()).paymentSettled, false);
+  assert.equal(facilitatorCalls, 0, "400 and 413 must never call the facilitator");
+
+  // 402 failed local payment header validation (bogus header)
+  const rBogus = await handleRequest(new Request(base, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": "not-base64!!!" },
+    body: goodBody,
+  }), LIVE_ENV, { fetchImpl: countingFetch });
+  assert.equal(rBogus.status, 402);
+  const bogus = await rBogus.json();
+  assert.ok(String(bogus.error).startsWith("invalid_payment_header"));
+  assert.equal(bogus.paymentSettled, false);
+
+  // 402 facilitator /verify rejection
+  const rVerify = await handleRequest(new Request(base, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": makeValidPaymentHeader() },
+    body: goodBody,
+  }), LIVE_ENV, { fetchImpl: async () => new Response(JSON.stringify({ isValid: false, invalidReason: "invalid_signature" }), { status: 400 }) });
+  assert.equal(rVerify.status, 402);
+  const verify = await rVerify.json();
+  assert.ok(String(verify.error).includes("payment_verification_failed"));
+  assert.equal(verify.paymentSettled, false);
+
+  // 402 facilitator /verify no answer (network error) happens before /settle
+  const rVerifyNet = await handleRequest(new Request(base, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": makeValidPaymentHeader() },
+    body: goodBody,
+  }), LIVE_ENV, { fetchImpl: async () => { throw new Error("ECONNRESET"); } });
+  assert.equal(rVerifyNet.status, 402);
+  assert.equal((await rVerifyNet.json()).paymentSettled, false);
+
+  // Unpaid 402 challenge stays unchanged (no paymentSettled field)
+  const rUnpaid = await handleRequest(new Request(base, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: goodBody,
+  }), LIVE_ENV, { fetchImpl: countingFetch });
+  assert.equal(rUnpaid.status, 402);
+  assert.equal("paymentSettled" in (await rUnpaid.json()), false);
+});
+
+test("PR131 Option A: /settle timeout, no answer, and rejection 402 omit paymentSettled", async () => {
+  const base = "https://celo-minipay-gate.intergalacticunlimited.com/scan";
+  const scenarios = [
+    {
+      name: "settle_timeout",
+      fetchImpl: async (url) => {
+        if (url.endsWith("/verify")) return new Response(JSON.stringify({ isValid: true }), { status: 200 });
+        const err = new Error("aborted");
+        err.name = "AbortError";
+        throw err;
+      },
+      expect: "payment_settlement_failed: timeout",
+    },
+    {
+      name: "settle_no_answer_network",
+      fetchImpl: async (url) => {
+        if (url.endsWith("/verify")) return new Response(JSON.stringify({ isValid: true }), { status: 200 });
+        throw new Error("ECONNRESET");
+      },
+      expect: "payment_settlement_failed: network_error",
+    },
+    {
+      name: "settle_no_answer_non_json",
+      fetchImpl: async (url) => url.endsWith("/verify")
+        ? new Response(JSON.stringify({ isValid: true }), { status: 200 })
+        : new Response("gateway timeout", { status: 504 }),
+      expect: "payment_settlement_failed",
+    },
+    {
+      name: "settle_rejected",
+      fetchImpl: async (url) => url.endsWith("/verify")
+        ? new Response(JSON.stringify({ isValid: true }), { status: 200 })
+        : new Response(JSON.stringify({ success: false, errorReason: "insufficient_balance" }), { status: 402 }),
+      expect: "payment_settlement_failed",
+    },
+  ];
+  for (const s of scenarios) {
+    const res = await handleRequest(new Request(base, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": makeValidPaymentHeader() },
+      body: JSON.stringify({ files: [{ path: "a.ts", content: "const a = 1;" }] }),
+    }), LIVE_ENV, { fetchImpl: s.fetchImpl });
+    assert.equal(res.status, 402, s.name);
+    const body = await res.json();
+    assert.ok(String(body.error).includes(s.expect), `${s.name}: got ${body.error}`);
+    assert.equal("paymentSettled" in body, false, `${s.name} must omit paymentSettled`);
+    const hdr = res.headers.get("PAYMENT-REQUIRED");
+    assert.equal("paymentSettled" in JSON.parse(atob(hdr)), false, `${s.name} header must omit paymentSettled`);
+  }
+});

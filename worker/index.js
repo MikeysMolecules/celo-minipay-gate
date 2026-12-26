@@ -295,8 +295,12 @@ async function callFacilitator(fetchImpl, url, bodyObj, apiKey, timeoutMs) {
   }
 }
 
-function paymentRequiredResponse(canonicalResourceUrl, env, errorReason) {
+// paymentSettledFalse: set true only on paths that provably never reached /settle
+// (failed payment header validation or failed facilitator /verify). Never set it on
+// /settle timeout, no answer, or any payment_settlement_failed path.
+function paymentRequiredResponse(canonicalResourceUrl, env, errorReason, paymentSettledFalse = false) {
   const payload = buildPaymentRequiredPayload(canonicalResourceUrl, env, errorReason);
+  if (paymentSettledFalse) payload.paymentSettled = false;
   const headerValue = toBase64Utf8(JSON.stringify(payload));
   if (headerValue.length > MAX_PAYMENT_HEADER_BYTES) {
     return jsonResponse({ error: "payment_header_limit_exceeded" }, 500, SCAN_CORS_HEADERS);
@@ -753,7 +757,7 @@ export async function handleRequest(request, env = {}, options = {}) {
     const contentLength = Number(request.headers.get("content-length") || "0");
     if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BYTES) {
       return jsonResponse(
-        { error: "payload_too_large", max_bytes: MAX_REQUEST_BYTES },
+        { error: "payload_too_large", max_bytes: MAX_REQUEST_BYTES, paymentSettled: false },
         413,
         SCAN_CORS_HEADERS
       );
@@ -773,7 +777,7 @@ export async function handleRequest(request, env = {}, options = {}) {
 
     const check = validatePaymentHeader(paymentHeader, env);
     if (!check.ok) {
-      return paymentRequiredResponse(canonicalResourceUrl, env, check.reason);
+      return paymentRequiredResponse(canonicalResourceUrl, env, check.reason, true);
     }
 
     // Validate request body BEFORE settling so malformed requests return 400 without charging caller
@@ -782,14 +786,14 @@ export async function handleRequest(request, env = {}, options = {}) {
       rawBody = await request.text();
     } catch {
       return jsonResponse(
-        { error: "invalid_request_body", message: "Unable to read request body" },
+        { error: "invalid_request_body", message: "Unable to read request body", paymentSettled: false },
         400,
         SCAN_CORS_HEADERS
       );
     }
     if (new TextEncoder().encode(rawBody).length > MAX_REQUEST_BYTES) {
       return jsonResponse(
-        { error: "payload_too_large", max_bytes: MAX_REQUEST_BYTES },
+        { error: "payload_too_large", max_bytes: MAX_REQUEST_BYTES, paymentSettled: false },
         413,
         SCAN_CORS_HEADERS
       );
@@ -797,7 +801,7 @@ export async function handleRequest(request, env = {}, options = {}) {
     const parsedBody = parseScanRequestBody(rawBody);
     if (!parsedBody.ok) {
       return jsonResponse(
-        { error: "invalid_request_body", message: parsedBody.message },
+        { error: "invalid_request_body", message: parsedBody.message, paymentSettled: false },
         400,
         SCAN_CORS_HEADERS
       );
@@ -835,7 +839,8 @@ export async function handleRequest(request, env = {}, options = {}) {
       return paymentRequiredResponse(
         canonicalResourceUrl,
         env,
-        `payment_verification_failed: ${String(reason).slice(0, 120)}`
+        `payment_verification_failed: ${String(reason).slice(0, 120)}`,
+        true
       );
     }
 
