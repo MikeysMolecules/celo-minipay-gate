@@ -28,6 +28,8 @@ node ./bin/celo-minipay-gate.js ./my-celo-app
 node ./bin/celo-minipay-gate.js ./my-celo-app --format md
 node ./bin/celo-minipay-gate.js ./my-celo-app --format json
 node ./bin/celo-minipay-gate.js ./my-celo-app --exceptions ./.celo-gate-exceptions.json --now 2026-12-24
+node ./bin/celo-minipay-gate.js ./my-celo-app --cache
+node ./bin/celo-minipay-gate.js ./my-celo-app --final
 ```
 
 ### Exit Codes
@@ -71,7 +73,68 @@ Live endpoint: `https://celo-minipay-gate.intergalacticunlimited.com`
 - `GET /health`: Health check and Celo mainnet contract metadata.
 - `GET /preview`: Free deterministic sample scan output.
 - `GET /openapi.json`: OpenAPI 3.1 specification.
+- `GET /result/<scan_hash>` and `POST /result`: Free reuse of an earlier paid result with a signed receipt (see Scan Result Reuse).
 - `POST /scan`: Paid x402 v2 scan endpoint on Celo mainnet (`eip155:42220`). Returns HTTP `402 Payment Required` with a compact `PAYMENT-REQUIRED` header (well under 8 KB), full `outputSchema`, `maxTimeoutSeconds: 120`, and offers for USDC, USDT, and USAT.
+
+## Scan Result Reuse
+
+When a coding agent scans the same unchanged source again, it can reuse the earlier result instead of scanning or paying again.
+
+### How the match works
+
+Each scan input gets a SHA-256 hash. The hash covers the scanned files (sorted by path, so file order does not matter), with paths normalized (backslashes become forward slashes, as the directory scanner does), the exact file contents, any exceptions, and the ruleset id (the tool version plus a ruleset number). If any file, exception, or rule changes, the hash changes and the old result is not reused.
+
+### CLI and Node API (local cache)
+
+```bash
+node ./bin/celo-minipay-gate.js ./my-celo-app --cache
+node ./bin/celo-minipay-gate.js ./my-celo-app --cache --cache-dir ./.celo-minipay-gate-cache
+node ./bin/celo-minipay-gate.js ./my-celo-app --final
+```
+
+- `--cache` stores each result in the cache directory (default `.celo-minipay-gate-cache/` in the current folder) under its hash, and returns the stored result when the hash matches.
+- Each cache entry is signed with a local key kept in the cache directory. A missing, expired, edited, or ruleset-mismatched entry is ignored and the scan runs again. A bad cache entry never counts as a pass.
+- A cached result is valid for 24 hours.
+- `--final` is the pre-deploy mode. It always runs a fresh scan and never reads the cache. Put it in your deploy step.
+- Cache status is printed to stderr, so `--format json` output on stdout stays valid JSON.
+- Exceptions are checked before the cache is read, so an expired exception still fails with exit code 1.
+
+```js
+import { scanDirectoryWithCache } from "celo-minipay-gate";
+
+const { report, cache } = scanDirectoryWithCache("./my-celo-app", { cache: true });
+console.log(report.verdict, cache.status); // cache.status is "hit" or "miss"
+
+const fresh = scanDirectoryWithCache("./my-celo-app", { cache: true, final: true });
+```
+
+### Paid x402 API (signed receipt)
+
+The Worker has no database. Instead, a paid `POST /scan` that settles successfully returns the report plus `scan_hash`, `ruleset`, and a signed `scan_receipt` (also in the `X-Scan-Receipt` response header). The receipt is signed with HMAC-SHA256 using the Worker secret `SCAN_RECEIPT_SECRET`. If that secret is not set, scans work as before and no receipt is issued.
+
+To reuse it for free, send the receipt back with the hash of your current source:
+
+- `GET /result/<scan_hash>` with the header `X-Scan-Receipt: <token>`
+- `POST /result` with JSON `{ "hash": "<scan_hash>", "receipt": "<token>" }`
+
+A valid receipt returns HTTP 200 with `reuse: true` and the earlier report. The receipt is valid for 24 hours after the paid scan. A missing, expired, edited, or ruleset-mismatched receipt, or a receipt for a different hash, returns `reuse: false` (HTTP 404, or 503 if receipts are not enabled). That means run a fresh paid `POST /scan`; it is never a pass.
+
+For the final pre-deploy check, add `?final=1` (or `"final": true` in the POST body). Final mode always refuses reuse with HTTP 409, so the deploy check is always a fresh paid scan.
+
+Only someone holding the receipt can read the stored result. Knowing the hash alone returns nothing, so the free lookup does not expose other users' results. The lookup allows 60 requests per minute per client IP on each Worker instance.
+
+```js
+import { checkReceiptReuse } from "celo-minipay-gate";
+
+const reuse = await checkReceiptReuse({
+  baseUrl: "https://celo-minipay-gate.intergalacticunlimited.com",
+  files,            // the same [{ path, content }] you would send to POST /scan
+  receipt: savedReceiptToken,
+});
+if (!reuse.reuse) {
+  // run a fresh paid POST /scan
+}
+```
 
 ## Verified Celo Mainnet Reference Addresses
 

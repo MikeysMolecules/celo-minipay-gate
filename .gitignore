@@ -6,3 +6,4 @@ proof/
 .env.*
 *.log
 .DS_Store
+.celo-minipay-gate-cache/

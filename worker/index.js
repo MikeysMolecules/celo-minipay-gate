@@ -6,6 +6,8 @@ import {
   X402_CELO_TOKENS,
 } from "../src/constants.js";
 import { scanFiles } from "../src/core-scanner.js";
+import { SCAN_RECEIPT_TTL_SECONDS, computeScanHash, isScanHash, rulesetId } from "../src/scan-hash.js";
+import { issueScanReceipt, receiptSecretConfigured, verifyScanReceipt } from "../src/scan-receipt.js";
 
 const DEFAULT_PLACEHOLDER_PAY_TO = "0x000000000000000000000000000000000000dEaD";
 const MAX_REQUEST_BYTES = 256 * 1024;
@@ -425,6 +427,112 @@ function buildOpenApiSpec(origin) {
   };
 }
 
+const RESULT_CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, X-Scan-Receipt",
+  "Access-Control-Max-Age": "86400",
+};
+
+const RESULT_PATH_RE = /^\/result\/([^/]*)$/;
+const MAX_RESULT_BODY_BYTES = 512 * 1024;
+
+// Best-effort per-isolate limit for the free receipt lookup. It is not a global limit.
+const RESULT_RATE_LIMIT = 60;
+const RESULT_RATE_WINDOW_MS = 60 * 1000;
+const resultRateBuckets = new Map();
+
+function resultRateLimited(request, nowMs = Date.now()) {
+  const ip = request.headers.get("cf-connecting-ip") || "unknown";
+  const bucket = resultRateBuckets.get(ip);
+  if (!bucket || nowMs - bucket.start >= RESULT_RATE_WINDOW_MS) {
+    if (resultRateBuckets.size > 10000) resultRateBuckets.clear();
+    resultRateBuckets.set(ip, { start: nowMs, count: 1 });
+    return false;
+  }
+  bucket.count++;
+  return bucket.count > RESULT_RATE_LIMIT;
+}
+
+function reuseRefused(reason, status = 404) {
+  return jsonResponse(
+    {
+      reuse: false,
+      reason,
+      next: "Run a fresh paid POST /scan. A refused reuse is never a pass.",
+    },
+    status,
+    RESULT_CORS_HEADERS
+  );
+}
+
+async function handleResultLookup(request, env, options, url, method) {
+  if (method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: { ...SECURITY_HEADERS, ...RESULT_CORS_HEADERS } });
+  }
+  if (method !== "GET" && method !== "POST") {
+    return jsonResponse({ error: "method_not_allowed", allow: "GET, POST, OPTIONS" }, 405, {
+      Allow: "GET, POST, OPTIONS",
+      ...RESULT_CORS_HEADERS,
+    });
+  }
+  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  if (resultRateLimited(request, nowMs)) {
+    return jsonResponse({ reuse: false, reason: "rate_limited" }, 429, { "Retry-After": "60", ...RESULT_CORS_HEADERS });
+  }
+
+  let hash;
+  let receipt;
+  let finalMode = url.searchParams.get("final") === "1";
+  if (method === "GET") {
+    const m = RESULT_PATH_RE.exec(url.pathname);
+    hash = m ? m[1] : "";
+    receipt = request.headers.get("x-scan-receipt") || "";
+  } else {
+    if (url.pathname !== "/result") return jsonResponse({ error: "not_found", path: url.pathname }, 404);
+    let raw = "";
+    try {
+      raw = await request.text();
+    } catch {
+      return reuseRefused("unreadable_body", 400);
+    }
+    if (new TextEncoder().encode(raw).length > MAX_RESULT_BODY_BYTES) return reuseRefused("body_too_large", 413);
+    let body;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      return reuseRefused("malformed_json", 400);
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) return reuseRefused("malformed_json", 400);
+    hash = typeof body.hash === "string" ? body.hash : "";
+    receipt = typeof body.receipt === "string" ? body.receipt : "";
+    if (body.final === true) finalMode = true;
+  }
+
+  // Final (pre-deploy) mode never accepts a reused result.
+  if (finalMode) return reuseRefused("final_mode_requires_fresh_scan", 409);
+  if (!isScanHash(hash)) return reuseRefused("invalid_hash", 400);
+  if (!receipt) return reuseRefused("missing_receipt", 404);
+
+  const checked = await verifyScanReceipt(receipt, { hash, secret: env && env.SCAN_RECEIPT_SECRET, nowMs });
+  if (!checked.ok) {
+    return reuseRefused(checked.reason, checked.reason === "receipts_disabled" ? 503 : 404);
+  }
+  const p = checked.payload;
+  return jsonResponse(
+    {
+      reuse: true,
+      hash: p.hash,
+      ruleset: p.ruleset,
+      issued_at: new Date(p.issued_at * 1000).toISOString(),
+      expires_at: new Date(p.expires_at * 1000).toISOString(),
+      report: p.report,
+    },
+    200,
+    RESULT_CORS_HEADERS
+  );
+}
+
 function escapeHtml(str) {
   return String(str)
     .replace(/&/g, "&amp;")
@@ -734,6 +842,10 @@ export async function handleRequest(request, env = {}, options = {}) {
     return jsonResponse(buildOpenApiSpec(url.origin), 200, {}, method);
   }
 
+  if (path === "/result" || path.startsWith("/result/")) {
+    return handleResultLookup(request, env, options, url, method);
+  }
+
   if (path === "/scan") {
     if (method === "OPTIONS") {
       return new Response(null, {
@@ -868,9 +980,33 @@ export async function handleRequest(request, env = {}, options = {}) {
     }
 
     const paymentResponseHeader = toBase64Utf8(JSON.stringify(settleResult.json));
-    return jsonResponse(report, 200, {
+
+    // Issue a signed receipt so the same unchanged input can be rechecked later without paying again.
+    // A receipt failure never fails the paid scan; the caller simply gets no receipt.
+    let body = report;
+    const extraHeaders = {};
+    try {
+      const scanHash = await computeScanHash(parsedBody.files, { exceptions: parsedBody.exceptions });
+      body = { ...report, scan_hash: scanHash, ruleset: rulesetId() };
+      const secret = env && env.SCAN_RECEIPT_SECRET;
+      if (receiptSecretConfigured(secret)) {
+        const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+        const token = await issueScanReceipt({ hash: scanHash, report, secret, nowMs });
+        body.scan_receipt = {
+          token,
+          expires_at: new Date((Math.floor(nowMs / 1000) + SCAN_RECEIPT_TTL_SECONDS) * 1000).toISOString(),
+          ttl_seconds: SCAN_RECEIPT_TTL_SECONDS,
+        };
+        extraHeaders["X-Scan-Receipt"] = token;
+      }
+    } catch {
+      body = report;
+    }
+
+    return jsonResponse(body, 200, {
       "PAYMENT-RESPONSE": paymentResponseHeader,
       "X-PAYMENT-RESPONSE": paymentResponseHeader,
+      ...extraHeaders,
       ...SCAN_CORS_HEADERS,
     });
   }

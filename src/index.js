@@ -9,5 +9,8 @@ export {
   RULES,
 } from "./constants.js";
 export { GateInputError, loadExceptions, parseIsoDate } from "./exceptions.js";
-export { scanSource, scanFiles, scanDirectory } from "./scanner.js";
+export { scanSource, scanFiles, scanDirectory, collectScanInputs } from "./scanner.js";
 export { formatReport } from "./formatters.js";
+export { computeScanHash, normalizeScanPath, rulesetId, RULESET_VERSION, SCAN_RECEIPT_TTL_SECONDS } from "./scan-hash.js";
+export { scanDirectoryWithCache, computeScanHashSync, DEFAULT_CACHE_DIR } from "./scan-cache.js";
+export { checkReceiptReuse } from "./remote-reuse.js";

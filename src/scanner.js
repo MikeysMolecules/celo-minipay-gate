@@ -44,7 +44,9 @@ function safeFsCall(fn, context) {
   }
 }
 
-export function scanDirectory(targetPath, options = {}) {
+// Returns the exact { path, content } inputs that scanDirectory would scan, after the
+// same path, symlink, size, and count checks. Used to hash a directory for result reuse.
+export function collectScanInputs(targetPath) {
   if (typeof targetPath !== "string" || !targetPath.trim()) {
     throw new GateInputError("Target path must be a non-empty string");
   }
@@ -58,17 +60,15 @@ export function scanDirectory(targetPath, options = {}) {
   );
 
   const stat = safeFsCall(() => fs.statSync(resolvedRoot), `Cannot stat "${targetPath}"`);
-  const started = performance.now();
-  const scannedPaths = [];
-  const allFindings = [];
-  const allSuppressed = [];
+  const files = [];
 
   if (stat.isFile()) {
     if (stat.size > MAX_FILE_BYTES) {
       throw new GateInputError(`File "${targetPath}" exceeds ${MAX_FILE_BYTES} byte limit (${stat.size} bytes)`);
     }
     const content = safeFsCall(() => fs.readFileSync(resolvedRoot, "utf8"), `Cannot read file "${targetPath}"`);
-    return scanSource(content, path.basename(resolvedRoot), options);
+    files.push({ path: path.basename(resolvedRoot), content });
+    return files;
   }
 
   if (!stat.isDirectory()) {
@@ -110,7 +110,7 @@ export function scanDirectory(targetPath, options = {}) {
       const ext = path.extname(entry.name).toLowerCase();
       if (!SCANNABLE_EXTS.has(ext)) continue;
 
-      if (scannedPaths.length >= MAX_SCAN_FILES) {
+      if (files.length >= MAX_SCAN_FILES) {
         throw new GateInputError(`Directory exceeds maximum scan file count (${MAX_SCAN_FILES})`);
       }
 
@@ -121,13 +121,28 @@ export function scanDirectory(targetPath, options = {}) {
 
       const rel = path.relative(resolvedRoot, fullPath).split(path.sep).join("/");
       const content = safeFsCall(() => fs.readFileSync(fullPath, "utf8"), `Cannot read file "${fullPath}"`);
-      const single = scanSource(content, rel, options);
-      scannedPaths.push(rel);
-      allFindings.push(...single.findings);
-      allSuppressed.push(...single.suppressed);
+      files.push({ path: rel, content });
     }
   }
 
+  return files;
+}
+
+export function scanDirectory(targetPath, options = {}) {
+  const started = performance.now();
+  const inputs = collectScanInputs(targetPath);
+  if (inputs.length === 1 && !safeFsCall(() => fs.statSync(fs.realpathSync(targetPath)).isDirectory(), `Cannot stat "${targetPath}"`)) {
+    return scanSource(inputs[0].content, inputs[0].path, options);
+  }
+  const allFindings = [];
+  const allSuppressed = [];
+  const scannedPaths = [];
+  for (const f of inputs) {
+    const single = scanSource(f.content, f.path, options);
+    scannedPaths.push(f.path);
+    allFindings.push(...single.findings);
+    allSuppressed.push(...single.suppressed);
+  }
   const elapsedMs = Number((performance.now() - started).toFixed(2));
   return buildReport(scannedPaths, allFindings, allSuppressed, elapsedMs);
 }

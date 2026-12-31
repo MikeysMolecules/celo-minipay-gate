@@ -5,6 +5,7 @@ import { VERSION } from "../src/constants.js";
 import { GateInputError, loadExceptions, parseIsoDate, todayIsoUtc } from "../src/exceptions.js";
 import { formatReport } from "../src/formatters.js";
 import { scanDirectory } from "../src/scanner.js";
+import { DEFAULT_CACHE_DIR, scanDirectoryWithCache } from "../src/scan-cache.js";
 
 const VALID_FORMATS = new Set(["text", "md", "json"]);
 
@@ -13,6 +14,7 @@ function printHelp() {
 
 Usage:
   celo-minipay-gate <path> [--format text|md|json] [--exceptions <file>] [--now YYYY-MM-DD]
+                         [--cache [--cache-dir <dir>]] [--final]
   celo-minipay-gate --version
   celo-minipay-gate --help
 
@@ -32,6 +34,9 @@ export function parseArgs(argv) {
   let showHelp = false;
   let showVersion = false;
   let endOfOptions = false;
+  let cache = false;
+  let finalMode = false;
+  let cacheDir = null;
 
   const markFlag = (flag) => {
     if (seenFlags.has(flag)) {
@@ -77,6 +82,18 @@ export function parseArgs(argv) {
         throw new GateInputError("--now requires a YYYY-MM-DD date");
       }
       now = parseIsoDate(argv[++i], "--now");
+    } else if (arg === "--cache") {
+      markFlag("--cache");
+      cache = true;
+    } else if (arg === "--final") {
+      markFlag("--final");
+      finalMode = true;
+    } else if (arg === "--cache-dir") {
+      markFlag("--cache-dir");
+      if (i + 1 >= argv.length || argv[i + 1].startsWith("-")) {
+        throw new GateInputError("--cache-dir requires a directory path");
+      }
+      cacheDir = argv[++i];
     } else if (arg.startsWith("-")) {
       throw new GateInputError(`Unknown flag: ${arg}`);
     } else {
@@ -102,6 +119,9 @@ export function parseArgs(argv) {
     format,
     exceptionsPath,
     now: now || todayIsoUtc(),
+    cache,
+    final: finalMode,
+    cacheDir: cacheDir || DEFAULT_CACHE_DIR,
   };
 }
 
@@ -120,7 +140,25 @@ export function runCli(argv) {
     const exceptions = opts.exceptionsPath
       ? loadExceptions(opts.exceptionsPath, opts.now)
       : [];
-    const report = scanDirectory(opts.targetPath, { exceptions });
+    if (opts.cacheDir !== DEFAULT_CACHE_DIR && !opts.cache) {
+      throw new GateInputError("--cache-dir requires --cache");
+    }
+    let report;
+    if (opts.cache || opts.final) {
+      const outcome = scanDirectoryWithCache(opts.targetPath, {
+        exceptions,
+        cache: opts.cache,
+        final: opts.final,
+        cacheDir: opts.cacheDir,
+      });
+      report = outcome.report;
+      const c = outcome.cache;
+      console.error(
+        "cache: " + c.status + (c.reason ? " (" + c.reason + ")" : "") + (c.hash ? " sha256=" + c.hash : "")
+      );
+    } else {
+      report = scanDirectory(opts.targetPath, { exceptions });
+    }
     console.log(formatReport(report, opts.format));
     return report.summary.blockers > 0 ? 2 : 0;
   } catch (err) {
