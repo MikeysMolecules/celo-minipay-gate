@@ -76,6 +76,14 @@ Live endpoint: `https://celo-minipay-gate.intergalacticunlimited.com`
 - `GET /result/<scan_hash>` and `POST /result`: Free reuse of an earlier paid result with a signed receipt (see Scan Result Reuse).
 - `POST /scan`: Paid x402 v2 scan endpoint on Celo mainnet (`eip155:42220`). Returns HTTP `402 Payment Required` with a compact `PAYMENT-REQUIRED` header (well under 8 KB), full `outputSchema`, `maxTimeoutSeconds: 120`, and offers for USDC, USDT, and USAT.
 
+### Base Mainnet USDC Offer
+
+When the Worker secrets `CDP_API_KEY_ID` and `CDP_API_KEY_SECRET` are both set, `POST /scan` adds a fourth offer to the same `402` response: USDC on Base mainnet (`eip155:8453`), token `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`, at the same price of 10000 atomic units (0.01 USDC), paid to the same `payTo` address. Base payments are verified and settled through the Coinbase CDP Facilitator (`https://api.cdp.coinbase.com/platform/v2/x402`), which authenticates each call with a short lived signed token made from those secrets. Celo payments keep using the Celo facilitator.
+
+The Base offer is enabled only when both CDP secrets are set and the secret is a recognized CDP key format (base64 Ed25519 or PEM EC). Without them, the `402` response lists only the three Celo offers, and a payment that names the Base network is rejected before any facilitator is contacted.
+
+When the Base offer is enabled, the `402` response also carries Bazaar discovery metadata in `extensions.bazaar`: the `POST` JSON input shape, an example output, and the input schema. After the CDP Facilitator settles a payment for this endpoint, it can index the endpoint for discovery by agents.
+
 ## Scan Result Reuse
 
 When a coding agent scans the same unchanged source again, it can reuse the earlier result instead of scanning or paying again.

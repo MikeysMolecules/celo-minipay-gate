@@ -8,6 +8,7 @@ import {
 import { scanFiles } from "../src/core-scanner.js";
 import { SCAN_RECEIPT_TTL_SECONDS, computeScanHash, isScanHash, rulesetId } from "../src/scan-hash.js";
 import { issueScanReceipt, receiptSecretConfigured, verifyScanReceipt } from "../src/scan-receipt.js";
+import { detectCdpKeyType, generateCdpJwt } from "../src/cdp-auth.js";
 
 const DEFAULT_PLACEHOLDER_PAY_TO = "0x000000000000000000000000000000000000dEaD";
 const MAX_REQUEST_BYTES = 256 * 1024;
@@ -17,6 +18,14 @@ const MAX_FILES_PER_SCAN = 200;
 const FACILITATOR_VERIFY_TIMEOUT_MS = 10000;
 const FACILITATOR_SETTLE_TIMEOUT_MS = 15000;
 const ATOMIC_PRICE_SIX_DEC = "10000"; // 0.01 USDC / USDT / USAT (6 decimals)
+
+// Base mainnet USDC offer, settled through the Coinbase CDP Facilitator.
+// USDC on Base and its EIP-712 domain (name "USD Coin", version "2") match the x402 default asset table.
+const BASE_MAINNET_CAIP2 = "eip155:8453";
+const BASE_MAINNET_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+const BASE_USDC_EXTRA = Object.freeze({ name: "USD Coin", version: "2" });
+const CDP_FACILITATOR_ORIGIN = "https://api.cdp.coinbase.com";
+const CDP_FACILITATOR_BASE_PATH = "/platform/v2/x402";
 
 const SECURITY_HEADERS = {
   "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
@@ -109,6 +118,23 @@ function resolveFacilitator(env) {
   };
 }
 
+// The Base offer is advertised only when both CDP API credentials are present and well formed,
+// so the endpoint never offers a payment route it cannot verify and settle.
+function resolveCdp(env) {
+  const apiKeyId = env && typeof env.CDP_API_KEY_ID === "string" ? env.CDP_API_KEY_ID.trim() : "";
+  const apiKeySecret = env && typeof env.CDP_API_KEY_SECRET === "string" ? env.CDP_API_KEY_SECRET.trim() : "";
+  const keyType = apiKeySecret ? detectCdpKeyType(apiKeySecret) : null;
+  return {
+    apiKeyId,
+    apiKeySecret,
+    configured: Boolean(apiKeyId && keyType),
+  };
+}
+
+function baseOfferEnabled(env) {
+  return resolvePayTo(env).configured && resolveCdp(env).configured;
+}
+
 function toBase64Utf8(str) {
   const bytes = new TextEncoder().encode(str);
   let binary = "";
@@ -127,8 +153,8 @@ function fromBase64Utf8(b64) {
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
-function buildAcceptsOffers(payTo) {
-  return X402_CELO_TOKENS.map((t) => ({
+function buildAcceptsOffers(payTo, includeBase = false) {
+  const offers = X402_CELO_TOKENS.map((t) => ({
     scheme: "exact",
     network: CELO_MAINNET_CAIP2,
     amount: ATOMIC_PRICE_SIX_DEC,
@@ -137,13 +163,90 @@ function buildAcceptsOffers(payTo) {
     maxTimeoutSeconds: MAX_TIMEOUT_SECONDS,
     extra: t.extra,
   }));
+  if (includeBase) {
+    offers.push({
+      scheme: "exact",
+      network: BASE_MAINNET_CAIP2,
+      amount: ATOMIC_PRICE_SIX_DEC,
+      asset: BASE_MAINNET_USDC,
+      payTo,
+      maxTimeoutSeconds: MAX_TIMEOUT_SECONDS,
+      extra: { ...BASE_USDC_EXTRA },
+    });
+  }
+  return offers;
 }
+
+// Bazaar discovery metadata (x402 v2 extensions.bazaar). The CDP Facilitator indexes a route
+// after it settles a payment for an endpoint that advertises this metadata.
+const SCAN_DISCOVERY_EXTENSION = Object.freeze({
+  bazaar: {
+    info: {
+      input: {
+        type: "http",
+        method: "POST",
+        bodyType: "json",
+        body: {
+          files: [{ path: "src/pay.ts", content: "const amount = parseEther(usdcInput);" }],
+        },
+      },
+      output: {
+        type: "json",
+        example: {
+          tool: "celo-minipay-gate",
+          version: VERSION,
+          verdict: "BLOCK",
+          summary: { files_scanned: 1, blockers: 1, reviews: 0, suppressed: 0, total_findings: 1 },
+        },
+      },
+    },
+    schema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      properties: {
+        input: {
+          type: "object",
+          properties: {
+            type: { type: "string", const: "http" },
+            method: { type: "string", enum: ["POST"] },
+            bodyType: { type: "string", enum: ["json"] },
+            body: {
+              type: "object",
+              required: ["files"],
+              properties: {
+                files: {
+                  type: "array",
+                  description: "Array of { path, content } source files to scan",
+                  items: {
+                    type: "object",
+                    required: ["path", "content"],
+                    properties: { path: { type: "string" }, content: { type: "string" } },
+                  },
+                },
+                exceptions: { type: "array", description: "Optional expiring exception entries" },
+              },
+            },
+          },
+          required: ["type", "method", "bodyType", "body"],
+          additionalProperties: false,
+        },
+        output: {
+          type: "object",
+          properties: { type: { type: "string" }, example: { type: "object" } },
+          required: ["type"],
+        },
+      },
+      required: ["input"],
+    },
+  },
+});
 
 export function buildPaymentRequiredPayload(requestUrl, env, errorMessage = "Payment required") {
   const { payTo, configured } = resolvePayTo(env);
-  const accepts = buildAcceptsOffers(payTo);
+  const includeBase = configured && resolveCdp(env).configured;
+  const accepts = buildAcceptsOffers(payTo, includeBase);
 
-  return {
+  const payload = {
     x402Version: 2,
     error: errorMessage,
     resource: {
@@ -155,6 +258,8 @@ export function buildPaymentRequiredPayload(requestUrl, env, errorMessage = "Pay
     outputSchema: SCAN_OUTPUT_SCHEMA,
     payoutConfigured: configured,
   };
+  if (includeBase) payload.extensions = SCAN_DISCOVERY_EXTENSION;
+  return payload;
 }
 
 const ACCEPTED_ASSET_MAP = new Map(X402_CELO_TOKENS.map((t) => [t.asset.toLowerCase(), t]));
@@ -185,13 +290,26 @@ function validatePaymentHeader(rawHeader, env = {}) {
   if (parsed.x402Version !== 2) {
     return { ok: false, reason: "invalid_payment_header: x402Version must be 2" };
   }
-  if (!parsed.accepted || parsed.accepted.network !== CELO_MAINNET_CAIP2 || parsed.accepted.scheme !== "exact") {
+  const acceptedNetwork = parsed.accepted && parsed.accepted.network;
+  const isBasePayment = acceptedNetwork === BASE_MAINNET_CAIP2;
+  if (!parsed.accepted || (acceptedNetwork !== CELO_MAINNET_CAIP2 && !isBasePayment) || parsed.accepted.scheme !== "exact") {
     return { ok: false, reason: "invalid_payment_header: unsupported network or scheme" };
   }
+  if (isBasePayment && !baseOfferEnabled(env)) {
+    return { ok: false, reason: "invalid_payment_header: Base payment route not enabled" };
+  }
   const asset = typeof parsed.accepted.asset === "string" ? parsed.accepted.asset.toLowerCase() : "";
-  const matchedToken = ACCEPTED_ASSET_MAP.get(asset);
-  if (!matchedToken) {
-    return { ok: false, reason: "invalid_payment_header: unsupported payment asset" };
+  let matchedToken;
+  if (isBasePayment) {
+    if (asset !== BASE_MAINNET_USDC.toLowerCase()) {
+      return { ok: false, reason: "invalid_payment_header: unsupported payment asset" };
+    }
+    matchedToken = { asset: BASE_MAINNET_USDC, extra: BASE_USDC_EXTRA };
+  } else {
+    matchedToken = ACCEPTED_ASSET_MAP.get(asset);
+    if (!matchedToken) {
+      return { ok: false, reason: "invalid_payment_header: unsupported payment asset" };
+    }
   }
   if (String(parsed.accepted.amount || "") !== ATOMIC_PRICE_SIX_DEC) {
     return { ok: false, reason: "invalid_payment_header: payment amount does not match offer" };
@@ -227,7 +345,7 @@ function validatePaymentHeader(rawHeader, env = {}) {
   }
   const matchedOffer = {
     scheme: "exact",
-    network: CELO_MAINNET_CAIP2,
+    network: isBasePayment ? BASE_MAINNET_CAIP2 : CELO_MAINNET_CAIP2,
     amount: ATOMIC_PRICE_SIX_DEC,
     asset: matchedToken.asset,
     payTo,
@@ -265,7 +383,7 @@ function parseScanRequestBody(rawBody) {
   return { ok: true, files: body.files, exceptions: body.exceptions || [] };
 }
 
-async function callFacilitator(fetchImpl, url, bodyObj, apiKey, timeoutMs) {
+async function callFacilitator(fetchImpl, url, bodyObj, apiKey, timeoutMs, extraHeaders = null) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -276,6 +394,7 @@ async function callFacilitator(fetchImpl, url, bodyObj, apiKey, timeoutMs) {
     if (apiKey) {
       headers["X-API-Key"] = apiKey;
     }
+    if (extraHeaders) Object.assign(headers, extraHeaders);
     const res = await fetchImpl(url, {
       method: "POST",
       headers,
@@ -295,6 +414,28 @@ async function callFacilitator(fetchImpl, url, bodyObj, apiKey, timeoutMs) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+// Calls the CDP Facilitator with a fresh Bearer JWT bound to this method, host, and path.
+// Any signing failure fails closed without contacting the facilitator.
+async function callCdpFacilitator(fetchImpl, env, action, bodyObj, timeoutMs) {
+  const { apiKeyId, apiKeySecret } = resolveCdp(env);
+  const reqPath = CDP_FACILITATOR_BASE_PATH + "/" + action;
+  let jwt;
+  try {
+    jwt = await generateCdpJwt({
+      apiKeyId,
+      apiKeySecret,
+      method: "POST",
+      host: new URL(CDP_FACILITATOR_ORIGIN).host,
+      path: reqPath,
+    });
+  } catch {
+    return { ok: false, status: 0, json: null, error: "cdp_auth_unavailable" };
+  }
+  return callFacilitator(fetchImpl, CDP_FACILITATOR_ORIGIN + reqPath, bodyObj, "", timeoutMs, {
+    Authorization: "Bearer " + jwt,
+  });
 }
 
 // paymentSettledFalse: set true only on paths that provably never reached /settle
@@ -921,7 +1062,8 @@ export async function handleRequest(request, env = {}, options = {}) {
 
     const { configured } = resolvePayTo(env);
     const { facilitatorUrl, enabled: facilitatorEnabled, apiKey } = resolveFacilitator(env);
-    if (!configured || !facilitatorEnabled || typeof fetchImpl !== "function") {
+    const payingOnBase = check.matchedOffer.network === BASE_MAINNET_CAIP2;
+    if (!configured || (!payingOnBase && !facilitatorEnabled) || typeof fetchImpl !== "function") {
       return paymentRequiredResponse(
         canonicalResourceUrl,
         env,
@@ -929,16 +1071,20 @@ export async function handleRequest(request, env = {}, options = {}) {
       );
     }
 
+    const isBasePayment = check.matchedOffer.network === BASE_MAINNET_CAIP2;
+
     const facilitatorPayload = {
       x402Version: 2,
       paymentPayload: check.paymentPayload,
       paymentRequirements: check.matchedOffer,
     };
 
-    // 1. Verify payment signature cryptographically with Celo x402 facilitator
-    const verifyResult = await callFacilitator(
-      fetchImpl,
-      `${facilitatorUrl}/verify`,
+    // 1. Verify payment signature cryptographically with the facilitator for the paid network
+    const verifyResult = isBasePayment
+      ? await callCdpFacilitator(fetchImpl, env, "verify", facilitatorPayload, FACILITATOR_VERIFY_TIMEOUT_MS)
+      : await callFacilitator(
+          fetchImpl,
+          `${facilitatorUrl}/verify`,
       facilitatorPayload,
       apiKey,
       FACILITATOR_VERIFY_TIMEOUT_MS
@@ -959,10 +1105,12 @@ export async function handleRequest(request, env = {}, options = {}) {
     // 2. Run deterministic scan before settling
     const report = scanFiles(parsedBody.files, { exceptions: parsedBody.exceptions });
 
-    // 3. Settle verified payment on-chain via Celo x402 facilitator
-    const settleResult = await callFacilitator(
-      fetchImpl,
-      `${facilitatorUrl}/settle`,
+    // 3. Settle verified payment on-chain via the facilitator for the paid network
+    const settleResult = isBasePayment
+      ? await callCdpFacilitator(fetchImpl, env, "settle", facilitatorPayload, FACILITATOR_SETTLE_TIMEOUT_MS)
+      : await callFacilitator(
+          fetchImpl,
+          `${facilitatorUrl}/settle`,
       facilitatorPayload,
       apiKey,
       FACILITATOR_SETTLE_TIMEOUT_MS
